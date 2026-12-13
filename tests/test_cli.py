@@ -163,6 +163,57 @@ class CommandTests(unittest.TestCase):
         self.assertFalse(key.exists())
         self.assertEqual(self.source.read_bytes(), DATA)
 
+    @unittest.skipUnless(os.name == "nt", "Windows ACLs")
+    def test_private_output_acls(self):
+        def powershell(script):
+            result = subprocess.run(
+                ["powershell.exe", "-NoProfile", "-NonInteractive", "-Command",
+                 "$ErrorActionPreference = 'Stop'\n" + script],
+                cwd=self.root, capture_output=True, timeout=30,
+            )
+            self.assertEqual(result.returncode, 0, result.stderr.decode(errors="replace"))
+
+        shared = self.root / "shared"
+        shared.mkdir()
+        powershell(r"""
+            $everyone = [System.Security.Principal.SecurityIdentifier]::new('S-1-1-0')
+            $acl = Get-Acl -LiteralPath 'shared'
+            $rule = [System.Security.AccessControl.FileSystemAccessRule]::new(
+                $everyone, 'Read', 'ObjectInherit', 'InheritOnly', 'Allow')
+            $acl.AddAccessRule($rule)
+            Set-Acl -LiteralPath 'shared' -AclObject $acl
+        """)
+
+        self.invoke("encrypt", self.source, "box", password=PASSWORD)
+        restored = shared / "restored"
+        self.invoke("decrypt", "box", restored, password=PASSWORD)
+        self.assertEqual(restored.read_bytes(), DATA)
+        self.invoke("keygen", shared / "private.pem", shared / "public.pem", password=PASSWORD)
+
+        powershell(r"""
+            $sidType = [System.Security.Principal.SecurityIdentifier]
+            $currentSid = [System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+            foreach ($path in @('shared\restored', 'shared\private.pem')) {
+                $acl = Get-Acl -LiteralPath $path
+                if (!$acl.AreAccessRulesProtected -or $acl.GetOwner($sidType).Value -ne $currentSid) {
+                    throw "$path has the wrong owner or allows ACL inheritance"
+                }
+                $rules = @($acl.GetAccessRules($true, $true, $sidType))
+                if ($rules.Count -ne 1 -or $rules[0].IsInherited -or
+                    $rules[0].IdentityReference.Value -ne $currentSid -or
+                    $rules[0].AccessControlType -ne 'Allow' -or
+                    $rules[0].FileSystemRights -ne 'FullControl') {
+                    throw "$path is missing the exclusive user access rule"
+                }
+            }
+            $public = Get-Acl -LiteralPath 'shared\public.pem'
+            $everyoneReads = $public.GetAccessRules($false, $true, $sidType) | Where-Object {
+                $_.IdentityReference.Value -eq 'S-1-1-0' -and $_.AccessControlType -eq 'Allow' -and
+                ($_.FileSystemRights -band [System.Security.AccessControl.FileSystemRights]::ReadData)
+            }
+            if (!$everyoneReads) { throw 'The public key did not inherit the directory read rule' }
+        """)
+
     def test_fingerprint(self):
         pub = self.root / "pub.pem"
         self.invoke("fingerprint", pub, status=3)

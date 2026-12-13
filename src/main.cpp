@@ -157,7 +157,8 @@ int run(std::vector<fs::path> args) {
             password.clear();
         }
         const CleanseOnExit clear_result(encrypting ? nullptr : &result);
-        cp::save_file(args[2], result);
+        cp::save_file(args[2], result, encrypting ? cp::OutputAccess::standard
+                                                 : cp::OutputAccess::owner_only);
         std::cout << (encrypting ? "加密完成，原文件仍保留。\n" : "解密完成，完整性校验通过。\n");
     } else if (args.size() == 3 && args[0] == "keygen") {
         password.read(from_pipe, true);
