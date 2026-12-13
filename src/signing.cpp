@@ -13,7 +13,6 @@ namespace cp {
 namespace {
 
 constexpr std::size_t signature_size = 64;
-constexpr int kdf_iterations = 600'000;
 
 template <typename T, typename D>
 auto checked(T* ptr, D deleter, const char* error) {
@@ -88,11 +87,14 @@ KeyPair generate_keys(const std::string& password) {
                        EVP_PKEY_free, "无法生成 Ed25519 密钥");
     auto info = checked(EVP_PKEY2PKCS8(key.get()), PKCS8_PRIV_KEY_INFO_free,
                         "无法编码私钥");
-    // Choose the PBKDF2 work factor explicitly instead of the PEM writer default.
+    // Keep scrypt within the memory limit of OpenSSL's PKCS#8 reader.
+    auto algorithm = checked(
+        PKCS5_pbe2_set_scrypt(EVP_aes_256_cbc(), nullptr, 16, nullptr, 1u << 14, 8, 5),
+        X509_ALGOR_free, "无法配置私钥加密参数");
     auto encrypted = checked(
-        PKCS8_encrypt(-1, EVP_aes_256_cbc(), password.data(), static_cast<int>(password.size()),
-                      nullptr, 16, kdf_iterations, info.get()),
+        PKCS8_set0_pbe(password.data(), static_cast<int>(password.size()), info.get(), algorithm.get()),
         X509_SIG_free, "无法加密私钥");
+    algorithm.release();  // Ownership transfers to encrypted on success.
     auto priv = checked(BIO_new(BIO_s_mem()), BIO_free, "无法分配私钥缓冲区");
     auto pub = checked(BIO_new(BIO_s_mem()), BIO_free, "无法分配公钥缓冲区");
     if (PEM_write_bio_PKCS8(priv.get(), encrypted.get()) != 1 ||

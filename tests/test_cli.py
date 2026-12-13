@@ -24,6 +24,10 @@ def flipped(data, index):
     return bytes(changed)
 
 
+def pem_der(pem):
+    return base64.b64decode(b"".join(pem.splitlines()[1:-1]), validate=True)
+
+
 class CommandTests(unittest.TestCase):
     def setUp(self):
         temp = tempfile.TemporaryDirectory()
@@ -164,7 +168,7 @@ class CommandTests(unittest.TestCase):
         self.invoke("fingerprint", pub, status=3)
         self.invoke("fingerprint", self.source, status=3)
         self.invoke("keygen", "key.pem", pub, password=PASSWORD)
-        der = base64.b64decode(b"".join(pub.read_bytes().splitlines()[1:-1]), validate=True)
+        der = pem_der(pub.read_bytes())
         pin = hashlib.sha256(der).hexdigest()
         self.assertEqual(self.invoke("fingerprint", pub), pin.encode() + b"\n")
         pub.write_bytes(b"\r\n".join(pub.read_bytes().splitlines()) + b"\r\n")
@@ -192,8 +196,11 @@ class CommandTests(unittest.TestCase):
     def test_signatures(self):
         key, pub, sig = (self.root / name for name in ("key.pem", "pub.pem", "data.sig"))
         self.invoke("keygen", key, pub, password=PASSWORD)
-        self.assertTrue(key.read_bytes().startswith(b"-----BEGIN ENCRYPTED PRIVATE KEY-----"))
-        self.assertTrue(pub.read_bytes().startswith(b"-----BEGIN PUBLIC KEY-----"))
+        private_pem, public_pem = key.read_bytes(), pub.read_bytes()
+        self.assertTrue(private_pem.startswith(b"-----BEGIN ENCRYPTED PRIVATE KEY-----"))
+        self.assertTrue(public_pem.startswith(b"-----BEGIN PUBLIC KEY-----"))
+        # DER encoding of id-scrypt (1.3.6.1.4.1.11591.4.11).
+        self.assertIn(bytes.fromhex("06 09 2b 06 01 04 01 da 47 04 0b"), pem_der(private_pem))
         if os.name == "posix":
             self.assertEqual(key.stat().st_mode & 0o077, 0)
         self.invoke("sign", self.source, key, sig, password=WRONG, status=3)
@@ -205,6 +212,19 @@ class CommandTests(unittest.TestCase):
         self.invoke("verify", self.source, pub, sig)
         openssl = shutil.which("openssl")
         if openssl and subprocess.check_output([openssl, "version"]).startswith(b"OpenSSL 3."):
+            password_line = PASSWORD + b"\n"
+            extracted = subprocess.run([openssl, "pkey", "-in", key.name, "-passin", "stdin",
+                                        "-pubout", "-outform", "DER"], input=password_line,
+                                       cwd=self.root, check=True, capture_output=True, timeout=15)
+            self.assertEqual(extracted.stdout, pem_der(public_pem))
+            # Rewrap the same Ed25519 key with the previous PBKDF2 settings.
+            subprocess.run([openssl, "pkcs8", "-topk8", "-in", key.name, "-passin", "stdin",
+                            "-out", "legacy.pem", "-passout", "stdin", "-v2", "aes-256-cbc",
+                            "-v2prf", "hmacWithSHA256", "-iter", "600000"],
+                           input=password_line * 2, cwd=self.root, check=True,
+                           capture_output=True, timeout=15)
+            self.invoke("sign", self.source, "legacy.pem", "legacy.sig", password=PASSWORD)
+            self.assertEqual((self.root / "legacy.sig").read_bytes(), signature)
             (self.root / "data.bin").write_bytes(DATA)
             subprocess.run([openssl, "pkeyutl", "-verify", "-pubin", "-inkey", pub.name,
                             "-rawin", "-in", "data.bin", "-sigfile", sig.name],
