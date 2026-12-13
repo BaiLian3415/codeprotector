@@ -1,6 +1,7 @@
 """Run with python3 tests/test_cli.py /path/to/codeprotector."""
 
 import base64
+from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import os
 from pathlib import Path
@@ -70,6 +71,47 @@ class CommandTests(unittest.TestCase):
         self.invoke("encrypt", self.source, "output", status=3)
         self.assertFalse((self.root / "output").exists())
 
+    def test_keyfilegen(self):
+        key, other = self.root / "密钥 文件", self.root / "other.key"
+        output = self.invoke("keyfilegen", key)
+        raw = key.read_bytes()
+        self.assertEqual(len(raw), 32)
+        self.assertNotIn(raw, output)
+        self.assertNotIn(raw.hex().encode(), output)
+        if os.name == "posix":
+            self.assertEqual(key.stat().st_mode & 0o077, 0)
+        self.invoke("keyfilegen", other)
+        self.assertNotEqual(other.read_bytes(), raw)
+        self.invoke("keyfilegen", key, status=3)
+        self.assertEqual(key.read_bytes(), raw)
+
+    def test_key_file_usage(self):
+        out = self.root / "out"
+        self.invoke("keyfilegen", status=2)
+        self.invoke("keyfilegen", out, password=PASSWORD, status=2)
+        for name in ("--key-file", "--unknown"):
+            self.invoke("keyfilegen", name, status=2)
+            for command in ("encrypt", "decrypt"):
+                self.invoke(command, self.source, name, password=PASSWORD, status=2)
+                self.invoke(command, name, out, password=PASSWORD, status=2)
+                self.invoke(command, self.source, out, "--key-file", name, status=2)
+            self.assertFalse((self.root / name).exists())
+        for command in ("encrypt", "decrypt"):
+            for options in (("--key-file",), ("--unknown", "key"),
+                            ("--key-file", "key", "--key-file", "key"),
+                            ("--password-stdin", "--key-file", "key"),
+                            ("--key-file", "key", "--password-stdin", "--password-stdin")):
+                self.invoke(command, self.source, out, *options, status=2)
+        self.assertFalse(out.exists())
+
+    def assert_password_only_decryption(self, box, out):
+        key = self.root / "extra.key"
+        key.write_bytes(bytes(range(32)))
+        self.invoke("decrypt", box, out, "--key-file", key, password=PASSWORD, status=3)
+        self.assertFalse(out.exists())
+        self.invoke("decrypt", box, out, password=PASSWORD)
+        self.assertEqual(out.read_bytes(), b"int main() { return 42; }\n")
+
     def test_v1_compatibility(self):
         # Independent AESGCM fixture with salt 00..0f and nonce 10..1b.
         box = self.root / "v1.cprotect"
@@ -78,9 +120,7 @@ class CommandTests(unittest.TestCase):
             "18191a1ba8ab0e1d3f4a34acdd0b7e810e1564847660215a76405c89bb0202cb"
             "fefc455ebc7b5451852dffc72652"
         ))
-        out = self.root / "v1.cpp"
-        self.invoke("decrypt", box, out, password=PASSWORD)
-        self.assertEqual(out.read_bytes(), b"int main() { return 42; }\n")
+        self.assert_password_only_decryption(box, self.root / "v1.cpp")
 
     def test_v2_compatibility(self):
         # Generated with hashlib.scrypt and AESGCM, using salt 00..0f and nonce 10..1b.
@@ -90,9 +130,65 @@ class CommandTests(unittest.TestCase):
             "18191a1b389facecca72611d10cf75b71d47b669722a339a210917b86ac78682"
             "215b140013ccc01d317342b06962"
         ))
-        out = self.root / "v2.cpp"
-        self.invoke("decrypt", box, out, password=PASSWORD)
+        self.assert_password_only_decryption(box, self.root / "v2.cpp")
+
+    def test_v3_compatibility(self):
+        # Same inputs as v2. Python cryptography HKDF-SHA256 over scrypt || 00..1f,
+        # salt 00..0f, info b"CodeProtector v3 AES-256-GCM", then AESGCM with header AAD.
+        box, key, out = (self.root / name for name in ("v3.cprotect", "v3.key", "v3.cpp"))
+        box.write_bytes(bytes.fromhex(
+            "4350524f54454303000102030405060708090a0b0c0d0e0f1011121314151617"
+            "18191a1b2cd5e51cc35957c54010f9c7e841df23c8c55bd8b156fad30b770c45"
+            "4ab13603e234f9f204e286f994a7"
+        ))
+        key.write_bytes(bytes(range(32)))
+        self.invoke("decrypt", box, out, "--key-file", key, password=PASSWORD)
         self.assertEqual(out.read_bytes(), b"int main() { return 42; }\n")
+
+    def test_key_file_round_trip(self):
+        key, box, out = (self.root / name for name in ("secret.key", "box", "out"))
+        self.invoke("keyfilegen", key)
+        raw = key.read_bytes()
+        self.invoke("encrypt", self.source, box, "--key-file", key, password=PASSWORD)
+        data = box.read_bytes()
+        self.assertTrue(data.startswith(b"CPROTEC\x03"))
+        self.assertNotIn(raw, data)
+        self.assertNotIn(MARKER, data)
+        self.invoke("decrypt", box, out, "--key-file", key, password=PASSWORD)
+        self.assertEqual(out.read_bytes(), DATA)
+        self.assertEqual(key.read_bytes(), raw)
+
+    def test_key_file_failures(self):
+        key, box, out = (self.root / name for name in ("secret.key", "box", "out"))
+        raw = bytes(range(32))
+        key.write_bytes(raw)
+        self.invoke("encrypt", self.source, box, "--key-file", key, password=PASSWORD)
+
+        def rejected(command, source, *options, password=PASSWORD):
+            self.invoke(command, source, out, *options, password=password, status=3)
+            self.assertFalse(out.exists())
+
+        rejected("encrypt", key, "--key-file", key.name)  # Same file, different paths.
+        for command, source in (("encrypt", self.source), ("decrypt", box)):
+            rejected(command, source, "--key-file", key, password=b"")
+            for size in (None, 0, 31, 33):
+                invalid = self.root / f"invalid-{size}.key"
+                if size is not None:
+                    invalid.write_bytes(bytes(range(size)))
+                rejected(command, source, "--key-file", invalid)
+
+        rejected("decrypt", box)
+        rejected("decrypt", box, "--key-file", key, password=WRONG)
+        key.write_bytes(flipped(raw, -1))
+        rejected("decrypt", box, "--key-file", key)
+        key.write_bytes(raw)
+        data = box.read_bytes()
+        for index in (8, 24, 36, -1):  # Salt, nonce, ciphertext, tag
+            with self.subTest(tampered_byte=index):
+                box.write_bytes(flipped(data, index))
+                rejected("decrypt", box, "--key-file", key)
+        box.write_bytes(b"CPROTEC\x02" + data[8:])
+        rejected("decrypt", box)
 
     def test_round_trip(self):
         for content in (DATA, b""):
@@ -167,6 +263,45 @@ class CommandTests(unittest.TestCase):
         self.assertFalse(key.exists())
         self.assertEqual(self.source.read_bytes(), DATA)
 
+    def test_key_pair_rollback(self):
+        # The public file is published first. A private-path collision must undo it.
+        private, public = self.root / "existing.key", self.root / "new.pem"
+        private.write_bytes(b"keep")
+        before = set(self.root.iterdir())
+        self.invoke("keygen", private, public, password=PASSWORD, status=3)
+        self.assertEqual(private.read_bytes(), b"keep")
+        self.assertEqual(set(self.root.iterdir()), before)
+
+    def test_competing_writers(self):
+        target = self.root / "shared.key"
+        before = set(self.root.iterdir())
+
+        def create(_):
+            return subprocess.run([str(EXE), "keyfilegen", target], cwd=self.root,
+                                  capture_output=True, timeout=30).returncode
+
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            self.assertEqual(sorted(pool.map(create, range(4))), [0, 3, 3, 3])
+        self.assertEqual(target.stat().st_size, 32)
+        self.assertEqual(set(self.root.iterdir()), before | {target})
+
+    @unittest.skipUnless(sys.platform == "linux", "Linux file size limit")
+    def test_interrupted_write_does_not_publish(self):
+        import resource
+        import signal
+
+        def limit_write():
+            resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
+            resource.setrlimit(resource.RLIMIT_FSIZE, (16, 16))
+            signal.signal(signal.SIGXFSZ, signal.SIG_DFL)
+
+        # Stop the producer after a partial write, without running C++ destructors.
+        target = self.root / "partial.key"
+        result = subprocess.run([str(EXE), "keyfilegen", target], cwd=self.root,
+                                capture_output=True, timeout=30, preexec_fn=limit_write)
+        self.assertEqual(result.returncode, -signal.SIGXFSZ, result.stderr)
+        self.assertFalse(target.exists())
+
     @unittest.skipUnless(os.name == "nt", "Windows ACLs")
     def test_private_output_acls(self):
         def powershell(script):
@@ -193,11 +328,12 @@ class CommandTests(unittest.TestCase):
         self.invoke("decrypt", "box", restored, password=PASSWORD)
         self.assertEqual(restored.read_bytes(), DATA)
         self.invoke("keygen", shared / "private.pem", shared / "public.pem", password=PASSWORD)
+        self.invoke("keyfilegen", shared / "secret.key")
 
         powershell(r"""
             $sidType = [System.Security.Principal.SecurityIdentifier]
             $currentSid = [System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value
-            foreach ($path in @('shared\restored', 'shared\private.pem')) {
+            foreach ($path in @('shared\restored', 'shared\private.pem', 'shared\secret.key')) {
                 $acl = [System.IO.File]::GetAccessControl($path)
                 if (!$acl.AreAccessRulesProtected -or $acl.GetOwner($sidType).Value -ne $currentSid) {
                     throw "$path has the wrong owner or allows ACL inheritance"
@@ -253,13 +389,25 @@ class CommandTests(unittest.TestCase):
         key, other, sig = (self.root / name for name in ("key.pem", "other.pem", "data.sig"))
         self.invoke("keygen", key, "pub.pem", password=PASSWORD)
         self.invoke("keygen", other, "other.pub", password=PASSWORD)
+        self.assert_replaced_key_rejected(key, other, "sign", self.source, key, sig)
+        self.assertFalse(sig.exists())
+
+    @unittest.skipUnless(os.name == "posix", "select on pipes requires POSIX")
+    def test_encrypt_rejects_replaced_key_file(self):
+        key, other, box = (self.root / name for name in ("secret.key", "other.key", "box"))
+        key.write_bytes(bytes(range(32)))
+        other.write_bytes(flipped(key.read_bytes(), -1))
+        self.assert_replaced_key_rejected(key, other, "encrypt", self.source, box, "--key-file", key)
+        self.assertFalse(box.exists())
+
+    def assert_replaced_key_rejected(self, key, other, *args):
         original = key.stat()
         self.assertEqual(other.stat().st_size, original.st_size)
         os.utime(other, ns=(original.st_atime_ns, original.st_mtime_ns))
 
-        # The signer reads the key first. Hold back the password's newline until
+        # The CLI reads the key first. Hold back the password's newline until
         # it has consumed the first bytes, so replacement is independent of timing.
-        command = [str(EXE), "sign", self.source, key, sig, "--password-stdin"]
+        command = [str(EXE), *args, "--password-stdin"]
         read_fd, write_fd = os.pipe()
         with os.fdopen(read_fd, "rb") as reader, os.fdopen(write_fd, "wb", buffering=0) as writer:
             writer.write(PASSWORD)
@@ -279,7 +427,6 @@ class CommandTests(unittest.TestCase):
                         process.kill()
                 self.assertEqual(process.returncode, 3, stderr)
                 self.assertEqual(stdout, b"")
-        self.assertFalse(sig.exists())
 
     def test_sign_fingerprint(self):
         key, pub, sig = (self.root / name for name in ("key.pem", "pub.pem", "data.sig"))

@@ -26,14 +26,16 @@ constexpr std::size_t max_password = 1023;
 constexpr auto usage = "CodeProtector " CODEPROTECTOR_VERSION R"(  |  单文件加密和签名
 
   codeprotector --version
-  codeprotector encrypt 原文件 密文 [--password-stdin]
-  codeprotector decrypt 密文 还原文件 [--password-stdin]
+  codeprotector keyfilegen 密钥文件
+  codeprotector encrypt 原文件 密文 [--key-file 密钥文件] [--password-stdin]
+  codeprotector decrypt 密文 还原文件 [--key-file 密钥文件] [--password-stdin]
   codeprotector keygen 私钥.pem 公钥.pem [--password-stdin]
   codeprotector sign 文件 私钥.pem 签名.sig [--fingerprint 可信公钥指纹] [--password-stdin]
   codeprotector fingerprint 公钥.pem
   codeprotector verify 文件 公钥.pem 签名.sig [--fingerprint 可信公钥指纹]
 
 原文件最大 256 MiB。所有输出都使用新文件名。
+使用 --key-file 时仍需密码。密钥文件须单独保管并备份，丢失后无法解密。
 交互输入密码时不显示字符。自动化场景可用 --password-stdin 从管道读取一行。
 请通过可信渠道获取公钥或 64 位十六进制 SHA-256 公钥指纹。
 签名独立保存，不修改原文件。
@@ -155,25 +157,57 @@ int run(std::vector<fs::path> args) {
         }
         args.resize(4);
     }
-    // A misplaced option must never become the signature path of an unpinned command.
-    const bool signature_args = args.size() == 4 &&
-        std::none_of(args.begin() + 1, args.end(), [](const fs::path& path) {
-            return path == "--fingerprint" || path == "--password-stdin";
-        });
+    const bool file_crypto = !args.empty() && (args[0] == "encrypt" || args[0] == "decrypt");
+    std::optional<fs::path> key_path;
+    if (file_crypto && args.size() == 5 && args[3] == "--key-file") {
+        key_path = args[4];
+        args.resize(3);
+    }
+    // Never turn a misplaced or misspelled option into a filename.
+    const auto invalid_path = [](const fs::path& path) {
+        const auto& s = path.native();
+        return s.empty() || (s.size() >= 2 && s[0] == '-' && s[1] == '-');
+    };
+    if (args.empty() || (key_path && invalid_path(*key_path)) ||
+        std::any_of(args.begin() + 1, args.end(), invalid_path)) {
+        std::cerr << usage;
+        return 2;
+    }
     Password password;
-    if (args.size() == 3 && (args[0] == "encrypt" || args[0] == "decrypt")) {
+    if (args.size() == 2 && args[0] == "keyfilegen" && !from_pipe) {
+        cp::Bytes key;
+        const CleanseOnExit clear_key(&key);
+        cp::generate_key_file(key);
+        cp::save_file(args[1], key, cp::OutputAccess::owner_only);
+        std::cout << "已生成 32 字节随机密钥文件，请单独保管并备份。\n";
+    } else if (args.size() == 3 && file_crypto) {
         const bool encrypting = args[0] == "encrypt";
         const auto limit = cp::max_file_size + (encrypting ? 0 : cp::envelope_size);
         cp::Bytes result;
         const CleanseOnExit clear_result(encrypting ? nullptr : &result);
         {
+            cp::Bytes key;
+            const CleanseOnExit clear_key(&key);
+            if (key_path) {
+                key = cp::read_file(*key_path, cp::key_file_size);
+                if (key.size() != cp::key_file_size) {
+                    throw std::runtime_error("密钥文件必须为 32 字节");
+                }
+                if (fs::equivalent(*key_path, args[1])) {
+                    throw std::runtime_error("密钥文件与输入文件必须分开");
+                }
+            }
             password.read(from_pipe, encrypting);
             auto input = cp::read_file(args[1], limit);
             const CleanseOnExit clear_input(encrypting ? &input : nullptr);
-            result = encrypting ? cp::encrypt(input, password.value)
-                                : cp::decrypt(input, password.value);
+            const auto* extra_key = key_path ? &key : nullptr;
+            result = encrypting ? cp::encrypt(input, password.value, extra_key)
+                                : cp::decrypt(input, password.value, extra_key);
             password.clear();
             cp::require_unchanged(args[1], input);
+            if (key_path) {
+                cp::require_unchanged(*key_path, key);
+            }
         }
         cp::save_file(args[2], result, encrypting ? cp::OutputAccess::standard
                                                  : cp::OutputAccess::owner_only);
@@ -184,7 +218,7 @@ int run(std::vector<fs::path> args) {
         password.clear();
         cp::save_keys(args[1], args[2], keys);
         std::cout << "已生成 Ed25519 密钥对。请保密保存私钥和密码。\n";
-    } else if (signature_args && args[0] == "sign") {
+    } else if (args.size() == 4 && args[0] == "sign") {
         const auto key = cp::read_file(args[2], pem_limit);
         password.read(from_pipe, false);
         const auto input = cp::read_file(args[1]);
@@ -196,8 +230,11 @@ int run(std::vector<fs::path> args) {
         std::cout << (expected ? "公钥指纹匹配，已生成独立签名。\n"
                               : "已生成独立签名，原文件未修改。\n");
     } else if (args.size() == 2 && args[0] == "fingerprint" && !from_pipe) {
-        std::cout << cp::fingerprint(cp::read_file(args[1], pem_limit)) << '\n';
-    } else if (signature_args && args[0] == "verify" && !from_pipe) {
+        const auto key = cp::read_file(args[1], pem_limit);
+        const auto pin = cp::fingerprint(key);
+        cp::require_unchanged(args[1], key);
+        std::cout << pin << '\n';
+    } else if (args.size() == 4 && args[0] == "verify" && !from_pipe) {
         const auto input = cp::read_file(args[1]);
         const auto key = cp::read_file(args[2], pem_limit);
         const auto signature = fs::file_size(args[3]) == 64 ? cp::read_file(args[3], 64) : cp::Bytes{};

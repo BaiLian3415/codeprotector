@@ -11,9 +11,11 @@ namespace cp {
 using Bytes = std::vector<unsigned char>;
 constexpr std::size_t max_file_size = 256u * 1024 * 1024;
 constexpr std::size_t envelope_size = 8 + 16 + 12 + 16;  // format ID, salt, nonce, tag
+constexpr std::size_t key_file_size = 32;
 
-Bytes encrypt(const Bytes& data, const std::string& password);
-Bytes decrypt(const Bytes& envelope, const std::string& password);
+void generate_key_file(Bytes& out);
+Bytes encrypt(const Bytes& data, const std::string& password, const Bytes* key_file = nullptr);
+Bytes decrypt(const Bytes& envelope, const std::string& password, const Bytes* key_file = nullptr);
 
 struct KeyPair {
     Bytes private_pem;
