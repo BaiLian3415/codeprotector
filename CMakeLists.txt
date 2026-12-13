@@ -48,7 +48,7 @@ endif()
 
 install(TARGETS codeprotector RUNTIME DESTINATION .)
 install(FILES README.md LICENSE DESTINATION .)
-install(FILES examples/fibonacci.cpp DESTINATION examples)
+install(FILES examples/fibonacci.cpp examples/branches.cpp DESTINATION examples)
 if(WIN32)
     find_file(LIBCLANG_DLL libclang.dll HINTS "${llvm_root}/bin" REQUIRED)
     # Keep the extracted Windows package independent of the CI runner's LLVM path.

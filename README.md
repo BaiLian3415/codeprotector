@@ -1,19 +1,25 @@
-# CodeProtector 1.0.1.1 预发布版
+# CodeProtector 1.0.1.2 预发布版
 
 这是 `1.0.1stable` 之前的预发布版本。后续预发布更新只递增第四段版本号。稳定版尚未发布。
 
 CodeProtector 只做 C++ 源码混淆。输入一个 `.cpp` 文件，输出可用原项目工具链编译的 C++ 源码。生成的程序沿用原项目的头文件和库，不需要 CodeProtector、libclang、密码或解密步骤。
 
-默认同时启用变量重命名、控制流改写、字面量改写和注释清理。可直接对照 [原始示例](examples/fibonacci.cpp) 与 [混淆结果](examples/fibonacci.obf.cpp)。两者均输出 `0 1 1 2 3 5 8 13 21 34`。
+默认启用变量改名、局部类型别名改名、控制流改写、字面量改写和注释清理。需要更紧凑的源码时，额外指定 `--compact`。
+
+| 示例 | 原始源码 | 混淆结果 | 运行输出 |
+| --- | --- | --- | --- |
+| 斐波那契数列，默认 8 层路由 | [fibonacci.cpp](examples/fibonacci.cpp) | [fibonacci.obf.cpp](examples/fibonacci.obf.cpp) | `0 1 1 2 3 5 8 13 21 34` |
+| 数字计分，含贯穿分支、结构化绑定和局部类型别名 | [branches.cpp](examples/branches.cpp) | [branches.obf.cpp](examples/branches.obf.cpp) | 依次输出 `A=15`、`B=26`、`C=30` |
 
 ## 快速开始
 
-在 [GitHub Actions](https://github.com/BaiLian3415/codeprotector/actions/workflows/build.yml) 的成功构建中下载 `CodeProtector-1.0.1.1-windows-x64`，完整解压，保留 `libclang.dll` 和 `clang-resource` 目录。Windows 上处理带有标准库的源码需要安装 Visual Studio 的“使用 C++ 的桌面开发”工作负载和 Windows SDK。建议使用 x64 开发者 PowerShell。
+在 [GitHub Actions](https://github.com/BaiLian3415/codeprotector/actions/workflows/build.yml) 的成功构建中下载 `CodeProtector-1.0.1.2-windows-x64`，完整解压，保留 `libclang.dll` 和 `clang-resource` 目录。Windows 上处理带有标准库的源码需要安装 Visual Studio 的“使用 C++ 的桌面开发”工作负载和 Windows SDK。建议使用 x64 开发者 PowerShell。
 
-包内 `examples` 目录包含原始源码、8 层的 `fibonacci.obf.cpp` 和 16 层的 `fibonacci.deep.cpp`。可先运行已经编译好的示例，或用自己的文件生成新源码。
+包内 `examples` 目录包含两组示例的源码、混淆结果和可执行文件，另附 16 层的 `fibonacci.deep.cpp`。可先运行示例，再用自己的文件生成新源码。
 
 ```powershell
 .\examples\fibonacci.exe
+.\examples\branches.exe
 .\codeprotector.exe --version
 .\codeprotector.exe obfuscate .\main.cpp .\main.obf.cpp --seed 42
 cl /nologo /std:c++17 /EHsc /utf-8 .\main.obf.cpp /Fe:main.exe
@@ -30,6 +36,21 @@ g++ -std=c++17 -O2 examples/demo.cpp -o build/demo
 
 混淆器会解析输入和生成的源码，不会自动执行用户程序。输出路径必须是**尚不存在的新文件**，推荐与输入放在同一目录。再次运行示例时请换一个输出文件名。
 
+## 1.0.1.2 的新增功能
+
+数字计分示例同时演示了新版的控制流、命名和字面量改写。下面的命令保留结构化绑定中的 `label`，其余可改写的局部变量和类型别名由固定种子生成新名字。
+
+```powershell
+.\codeprotector.exe obfuscate .\examples\branches.cpp .\examples\demo.cpp --cfg-depth 4 --seed 42 --keep label --compact
+cl /nologo /std:c++17 /EHsc /utf-8 .\examples\demo.cpp /Fe:demo.exe
+.\demo.exe
+```
+
+- **控制流改写**支持 `if (初始化语句; 条件)`、在 `if` 和 `while` 条件中声明变量、带标量声明条件的 `for`，以及范围 `for` 的单表达式循环体。保留范围本身、迭代器和引用绑定。条件只求值一次，`continue` 仍执行原来的递增表达式，`break` 跳过递增。
+- **分支重排**按种子打乱可独立移动的 `switch` 分支。共用语句的标签和连续贯穿的 `case` 始终成组移动。自然执行到右花括号的末组留在最后。含共享声明、宏或无法确定归属的标签时跳过重排。
+- **`--keep 名称`** 可以重复使用，按原拼写保留所有同名局部变量、形参、结构化绑定及类型别名。该选项需要启用 `rename` 或 `aliases`，也会阻止工具把保留的名字分配给生成的标识符。
+- **`--compact`** 只压缩同一行中词法单元之间的空格和制表符。保留换行、宏调用、预处理指令及被保留的注释。压缩后再次分词，逐个核对所有词法单元的起止位置。8 层斐波那契示例使用此选项后从 9,440 字节减至 8,372 字节。
+
 ## 调整控制流深度
 
 默认采用 8 层路由。在需要更复杂的控制流时，可以用 `--cfg-depth 16` 生成最高深度的版本。
@@ -42,28 +63,31 @@ g++ -std=c++17 -O2 examples/demo.cpp -o build/demo
 
 | `--cfg-depth` | 每个路由图的路径组合数 | 示例源码大小 |
 | ---: | ---: | ---: |
-| 0 | 1，沿用旧版分派 | 1,122 字节 |
-| 8，默认 | 256 | 9,435 字节 |
-| 16 | 65,536 | 17,378 字节 |
+| 0 | 1，沿用旧版分派 | 1,127 字节 |
+| 8，默认 | 256 | 9,440 字节 |
+| 16 | 65,536 | 17,383 字节 |
 
-上表使用 `examples/fibonacci.cpp`、种子 `42`、全部变换和 LF 换行。深度为 d 时，每个路由图增加 2d 个 `case`，有 2ᵈ 种路径组合，每次分派只经过 d 层。测试会在生成的循环中记录完整路径并去重，验证连续 65,536 次分派能覆盖 16 层的全部组合。短循环或单次分支通常只经过其中一部分。路径组合数不能直接衡量逆向难度。
+上表使用 `examples/fibonacci.cpp`、种子 `42`、默认变换和 LF 换行。深度为 d 时，每个路由图增加 2d 个 `case`，有 2ᵈ 种路径组合，每次分派只经过 d 层。测试会在生成的循环中记录完整路径并去重，验证连续 65,536 次分派能覆盖 16 层的全部组合。短循环或单次分支通常只经过其中一部分。路径组合数不能直接衡量逆向难度。
 
-较大的深度会增加编译时间和运行开销，尤其是频繁执行的小循环。先用真实负载测试，再为热点文件选择较低深度。`--cfg-depth 0` 保留原有的控制流改写。若要完全跳过控制流改写，可用 `--passes rename,literals,comments`。
+较大的深度会增加编译时间和运行开销，尤其是频繁执行的小循环。先用真实负载测试，再为热点文件选择较低深度。`--cfg-depth 0` 使用原有的分派方式，跳过新增的声明条件和 `switch` 重排。若要完全跳过控制流改写，可用 `--passes rename,aliases,literals,comments`。
 
 ## 混淆选项
 
 ```text
-codeprotector obfuscate 输入.cpp 输出.cpp [--passes rename,cfg,literals,comments] [--cfg-depth 0..16] [--seed N] [--std c++17|c++20|c++23] [-I 目录] [-D 名称[=值]]
+codeprotector obfuscate 输入.cpp 输出.cpp [--passes rename,aliases,cfg,literals,comments]
+    [--cfg-depth 0..16] [--keep 名称] [--compact] [--seed N]
+    [--std c++17|c++20|c++23] [-I 目录] [-D 名称[=值]]
 ```
 
 | 变换 | 处理范围 |
 | --- | --- |
-| `rename` | 根据 Clang 声明和引用关系，为局部变量和形参生成不同的标识符。保留函数名、全局变量、成员和无法可靠绑定的名字。 |
-| `cfg` | 为连续表达式及常规 `for`、`while`、`do … while` 生成状态分派，改写适合的 `if/else`。启用分层路由后也支持只有一个独立表达式的短函数，以及使用 `break` 的分支。保留对象的声明作用域和原有跳转目标。 |
-| `literals` | 将支持的十进制 `int` 字面量改写成等值常量表达式，保留零的空指针常量语义。使用固定宽度的转义表示普通 ASCII 字符串，跳过原始字符串、用户定义后缀及复杂转义。 |
+| `rename` | 按 Clang 声明和引用关系改写局部变量、形参和结构化绑定。保留函数名、全局变量、成员及无法可靠绑定的名字。 |
+| `aliases` | 改写函数内的 `using` 和 `typedef` 类型别名及对应的引用。保留类成员别名和为匿名类或枚举命名的声明。 |
+| `cfg` | 改写适合的连续表达式、短函数、`if/else`、`for`、`while` 和 `do … while`，并重排独立的 `switch` 分支组。 |
+| `literals` | 支持二、八、十、十六进制整数、数字分隔符、常见整数后缀及 C++23 尺寸后缀。保留类型选择规则以及零的空指针常量语义。改写可打印 ASCII 字符及字符串，保留编码前缀。跳过原始字符串、用户定义后缀、复杂转义和 `static_assert` 诊断文字。 |
 | `comments` | 移除普通注释并保留分隔空白和换行。保留带有 SPDX、Copyright、`@license`、`//!` 或 `/*!` 等标记的注释。 |
 
-省略 `--passes` 时启用全部四项。指定时只执行列出的变换，只有启用 `cfg` 才能设置 `--cfg-depth`。默认随机选择种子并打印各项改写数量。固定 `--seed` 可以在相同输入、版本、工具链、深度和预处理配置下复现输出，范围为 0 到 18446744073709551615。
+省略 `--passes` 时启用表中五项。指定时只执行列出的变换，只有启用 `cfg` 才能设置 `--cfg-depth`。`--compact` 默认关闭。工具默认随机选择种子并打印各项改写数量。固定 `--seed` 可以在相同输入、版本、工具链和选项下复现输出，范围为 0 到 18446744073709551615。
 
 例如，只改写变量和控制流，按 C++20 解析，并指定项目头文件和宏。
 
@@ -75,11 +99,18 @@ codeprotector obfuscate src/main.cpp src/main.obf.cpp --std c++20 --passes renam
 
 ## 适用范围
 
-- 每次只改写一个 UTF-8 主源文件，头文件保持原样。输入上限为 8 MiB 和 100 万个词法单元，输出上限为 64 MiB。
-- 工具避开预处理指令、宏展开和未激活的条件编译分支。带跳转标签、声明条件、`if constexpr` 等结构的区域会按适用性跳过控制流改写。不同文件的实际改写数量会有差异。
+- 每次只改写一个 UTF-8 主源文件，头文件保持原样。输入上限为 8 MiB 和 100 万个词法单元，压缩前的输出上限为 64 MiB。使用 `--compact` 时，压缩前的输出还需在 100 万个词法单元以内。
+- 工具避开预处理指令、宏展开和未激活的条件编译分支。跳转标签、`if constexpr`、`if consteval` 等结构会限制控制流改写。不同文件的实际改写数量会有差异。
+- 含递增表达式的 `for` 若使用类对象、引用或依赖模板参数的声明条件，保留循环头，继续处理适合的循环体。GCC 14 和 Clang 19 在条件对象的析构时机上有差异。测试分别用各编译器对照改写前后的行为。
 - 写出前会在目标路径重新做 Clang 语法检查并核对解析到的头文件。参数错误返回 `2`，文件、解析、验证错误或没有可安全改写的内容返回 `3`，成功返回 `0`。可用 `--help` 查看命令。
 - 语法检查无法证明所有编译配置下的行为一致。使用 `__FILE__`、源码位置、宏或编译器扩展的项目请在目标环境编译并运行原有测试。保留原始源码，分发前核对所需许可声明。
 - 混淆提高阅读和修改源码的成本。编译器可能优化掉生成的状态机和常量表达式。请勿把密钥或凭据嵌入程序。
+
+## 设计参考
+
+- 根据 C++ 工作草案中的 [条件语句](https://github.com/cplusplus/draft/blob/main/source/statements.tex#L385-L408)、[switch 标签与贯穿](https://github.com/cplusplus/draft/blob/main/source/statements.tex#L456-L525) 和 [循环及对象生命周期](https://github.com/cplusplus/draft/blob/main/source/statements.tex#L619-L714) 划定可移动的语句范围。
+- 根据 [整数类型候选表](https://github.com/cplusplus/draft/blob/main/source/lex.tex#L1379-L1458) 保留原后缀和大整数的进制类别，按 [非求值字符串规则](https://github.com/cplusplus/draft/blob/main/source/lex.tex#L2188-L2206) 保留诊断文字。
+- 参考 Clang 的 [声明类型分类](https://github.com/llvm/llvm-project/blob/main/clang-tools-extra/clang-tidy/readability/IdentifierNamingCheck.cpp#L1160-L1276) 和 [词法单元拼接检查](https://github.com/llvm/llvm-project/blob/main/clang/lib/Lex/TokenConcatenation.cpp#L149-L212)，以及 Terser 的 [保留名称选项](https://github.com/terser/terser/blob/master/README.md#L98-L114)。本项目用 libclang 解析 C++，按声明位置绑定引用，压缩后重新核对词法边界。
 
 ## 从源码构建
 

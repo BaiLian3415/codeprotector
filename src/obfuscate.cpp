@@ -11,10 +11,21 @@ namespace {
 constexpr auto overlap = "源码改写区间重叠，已停止写出";
 constexpr std::size_t output_limit = 64u * 1024 * 1024;
 
-bool local(CXCursor cursor) {
-    if (cursor.kind != CXCursor_ParmDecl && cursor.kind != CXCursor_VarDecl) return false;
-    const auto storage = clang_Cursor_getStorageClass(cursor);
-    if (storage == CX_SC_Extern || storage == CX_SC_PrivateExtern) return false;
+bool is_alias(CXCursorKind kind) {
+    return kind == CXCursor_TypeAliasDecl || kind == CXCursor_TypedefDecl;
+}
+
+bool local(CXCursor cursor, const Syntax& tree, const Options& options) {
+    if (is_alias(cursor.kind)) {
+        if (!options.aliases) return false;
+    } else if (cursor.kind == CXCursor_UnexposedDecl) {
+        if (!options.rename || !tree.bindings.count(tree.location(cursor))) return false;
+    } else {
+        if (!options.rename || (cursor.kind != CXCursor_ParmDecl &&
+                                cursor.kind != CXCursor_VarDecl)) return false;
+        const auto storage = clang_Cursor_getStorageClass(cursor);
+        if (storage == CX_SC_Extern || storage == CX_SC_PrivateExtern) return false;
+    }
     switch (clang_getCursorSemanticParent(cursor).kind) {
     case CXCursor_FunctionDecl:
     case CXCursor_CXXMethod:
@@ -28,26 +39,37 @@ bool local(CXCursor cursor) {
     }
 }
 
-void rename_variables(Rewrite& edits) {
+void rename_locals(Rewrite& edits, const Options& options) {
     const auto& tree = edits.syntax;
     // Declaration locations distinguish same-spelled locals in nested scopes.
     // Preserve a symbol if any use is outside the editable main file.
     struct Symbol {
         std::string name;
         std::vector<Span> occurrences;
+        bool alias;
     };
     std::map<unsigned, Symbol> symbols;
-    std::unordered_set<std::string> keep;
+    auto keep = options.keep;
     std::unordered_set<std::string> candidates;
     for (const auto& token : tree.tokens) {
         if (token.kind != CXToken_Identifier) continue;
         const auto c = token.cursor;
         if (token.frozen || clang_isInvalid(c.kind)) {
             keep.emplace(token.text);
-        } else if (local(c) && tree.location(c) == token.span.begin &&
+        } else if (local(c, tree, options) && tree.location(c) == token.span.begin &&
                    spelling(c) == token.text && !tree.external_references.count(token.span.begin) &&
                    tree.extent(clang_getCursorSemanticParent(c))) {
-            symbols.emplace(token.span.begin, Symbol{std::string(token.text), {token.span}});
+            if (is_alias(c.kind)) {
+                // A typedef can also supply the name of an unnamed class or enum.
+                for (const auto child : children(c)) {
+                    if (child.kind == CXCursor_StructDecl || child.kind == CXCursor_ClassDecl ||
+                        child.kind == CXCursor_EnumDecl || child.kind == CXCursor_UnionDecl) {
+                        keep.emplace(token.text);
+                    }
+                }
+            }
+            symbols.emplace(token.span.begin,
+                            Symbol{std::string(token.text), {token.span}, is_alias(c.kind)});
             candidates.emplace(token.text);
         }
     }
@@ -55,9 +77,11 @@ void rename_variables(Rewrite& edits) {
         if (token.kind != CXToken_Identifier || token.frozen) continue;
         const auto c = token.cursor;
         const auto ref = clang_getCursorReferenced(c);
-        if ((c.kind == CXCursor_DeclRefExpr || c.kind == CXCursor_VariableRef ||
-             c.kind == CXCursor_UnexposedExpr) &&
-            (ref.kind == CXCursor_ParmDecl || ref.kind == CXCursor_VarDecl)) {
+        if ((c.kind == CXCursor_TypeRef && is_alias(ref.kind)) ||
+            ((c.kind == CXCursor_DeclRefExpr || c.kind == CXCursor_VariableRef ||
+              c.kind == CXCursor_UnexposedExpr) &&
+             (ref.kind == CXCursor_ParmDecl || ref.kind == CXCursor_VarDecl ||
+              ref.kind == CXCursor_UnexposedDecl))) {
             auto found = symbols.find(tree.location(ref));
             if (found != symbols.end()) {
                 if (token.text != found->second.name) keep.insert(found->second.name);
@@ -79,37 +103,77 @@ void rename_variables(Rewrite& edits) {
         if (keep.count(symbol.name)) continue;
         const auto replacement = edits.name();
         for (const auto span : symbol.occurrences) edits.replace(span, replacement);
-        ++edits.result.symbols;
+        if (symbol.alias) ++edits.result.aliases;
+        else ++edits.result.symbols;
     }
 }
 
 std::string integer(Rewrite& edits, const Token& token) {
-    const auto text = token.text;
-    if (clang_getCursorType(token.cursor).kind != CXType_Int || text.empty()) return {};
-    // In C++ a null pointer constant must remain a literal zero.
-    if (text == "0") return "0x0";
-    if (text.front() == '0') return {};
-    int value = 0;
-    const auto* end = text.data() + text.size();
-    const auto parsed = std::from_chars(text.data(), end, value);
-    if (parsed.ec != std::errc{} || parsed.ptr != end || value <= 0) return {};
-    // Both operands and the result have type int, including in constant expressions.
+    switch (clang_getCursorType(token.cursor).kind) {
+    case CXType_Int:
+    case CXType_UInt:
+    case CXType_Long:
+    case CXType_ULong:
+    case CXType_LongLong:
+    case CXType_ULongLong:
+        break;
+    default:
+        return {};
+    }
+    std::string digits;
+    for (const char c : token.text) {
+        if (c != '\'') digits += c;
+    }
+    if (digits.empty()) return {};
+    int base = digits.front() == '0' ? 8 : 10;
+    const auto* begin = digits.data();
+    const auto* end = begin + digits.size();
+    if (digits.size() > 2 && digits.front() == '0') {
+        if (digits[1] == 'x' || digits[1] == 'X') base = 16;
+        if (digits[1] == 'b' || digits[1] == 'B') base = 2;
+        if (base != 8) begin += 2;
+    }
+    std::uint64_t value = 0;
+    const auto parsed = std::from_chars(begin, end, value, base);
+    if (parsed.ec != std::errc{}) return {};
+    const std::string suffix(parsed.ptr, end);
+    auto normalized = suffix;
+    for (auto& c : normalized) {
+        if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
+    }
+    if (!normalized.empty() && normalized != "u" && normalized != "l" &&
+        normalized != "ll" && normalized != "ul" && normalized != "lu" &&
+        normalized != "ull" && normalized != "llu" && normalized != "z" &&
+        normalized != "uz" && normalized != "zu") return {};
+    // Only a literal zero is a null pointer constant. Preserve its suffix too.
+    if (value == 0) return (base == 16 ? "0b0" : "0x0") + suffix;
+    // Large decimal literals and non-decimal literals have different candidate
+    // types. Change only the low 15 bits, preserving all type thresholds and
+    // the original suffix across both LP64 and LLP64 data models.
     const auto mask = 1 + edits.random() % 0x7fffu;
-    return "(0x" + hex(mask) + " ^ 0x" + hex(mask ^ static_cast<unsigned>(value)) + ")";
+    const auto format = [&](std::uint64_t n) {
+        return (base == 10 && value > 0x7fff ? std::to_string(n) : "0x" + hex(n)) + suffix;
+    };
+    return "(" + format(mask) + " ^ " + format(mask ^ value) + ")";
 }
 
-std::string string_literal(std::string_view text) {
-    // Only ordinary ASCII string tokens. Preserve escape sequences and skip
-    // raw, prefixed, user-defined and character-set-sensitive literals.
-    if (text.size() <= 2 || text.front() != '"' || text.back() != '"') return {};
-    std::string result = "\"";
-    for (std::size_t i = 1; i + 1 < text.size(); ++i) {
+std::string quoted_literal(std::string_view text, char quote) {
+    // Keep the encoding prefix. Skip raw strings, user-defined suffixes,
+    // multicharacter literals, complex escapes and non-ASCII text.
+    const auto first = text.find(quote);
+    if (first == text.npos || text.size() <= first + 2 || text.back() != quote) return {};
+    const auto prefix = text.substr(0, first);
+    if (!prefix.empty() && prefix != "L" && prefix != "u" &&
+        prefix != "U" && prefix != "u8") return {};
+    if (quote == '\'' && text.size() != first + 3) return {};
+    std::string result(text.substr(0, first + 1));
+    for (auto i = first + 1; i + 1 < text.size(); ++i) {
         const auto c = static_cast<unsigned char>(text[i]);
         if (c == '\\') {
             if (std::string_view("'\"?\\abfnrtv").find(text[i + 1]) == std::string_view::npos) return {};
             result.append(text.substr(i, 2));
             ++i;
-        } else if (c >= 32 && c < 127 && c != '"') {
+        } else if (c >= 32 && c < 127 && text[i] != quote) {
             // Three octal digits cannot consume a following digit.
             result += '\\';
             result += static_cast<char>('0' + (c >> 6));
@@ -119,7 +183,7 @@ std::string string_literal(std::string_view text) {
             return {};
         }
     }
-    result += '"';
+    result += quote;
     return result;
 }
 
@@ -147,7 +211,9 @@ void rewrite_tokens(Rewrite& edits, const Options& options) {
             if (token.cursor.kind == CXCursor_IntegerLiteral) {
                 replacement = integer(edits, token);
             } else if (token.cursor.kind == CXCursor_StringLiteral) {
-                replacement = string_literal(token.text);
+                replacement = quoted_literal(token.text, '"');
+            } else if (token.cursor.kind == CXCursor_CharacterLiteral) {
+                replacement = quoted_literal(token.text, '\'');
             }
             if (!replacement.empty() && replacement != token.text) {
                 edits.replace(token.span, std::move(replacement));
@@ -165,8 +231,10 @@ std::string hex(std::uint64_t value) {
     return {digits, result.ptr};
 }
 
-Rewrite::Rewrite(Syntax& tree, std::uint64_t seed)
-    : syntax(tree), projected_size_(tree.source.size()), reserved_(tree.macro_names), random_(seed) {
+Rewrite::Rewrite(Syntax& tree, const Options& options)
+    : syntax(tree), projected_size_(tree.source.size()), reserved_(tree.macro_names),
+      random_(options.seed) {
+    reserved_.insert(options.keep.begin(), options.keep.end());
     for (const auto& t : tree.tokens) {
         if (t.kind == CXToken_Identifier) reserved_.emplace(t.text);
     }
@@ -233,23 +301,19 @@ Result obfuscate(const std::filesystem::path& input, const std::filesystem::path
     Result result;
     std::vector<std::string> headers;
     {
-        detail::Translation unit(input, source, options, false);
+        detail::Translation unit(input, source, options, detail::Translation::Stage::input);
         headers = unit.included_files();
         detail::Syntax syntax(unit, input, source);
-        detail::Rewrite edits(syntax, options.seed);
-        if (options.rename) detail::rename_variables(edits);
+        detail::Rewrite edits(syntax, options);
+        if (options.rename || options.aliases) detail::rename_locals(edits, options);
         detail::rewrite_tokens(edits, options);
         if (options.cfg) detail::transform_flow(edits, options.cfg_depth);
         result = std::move(edits.result);
         result.source = edits.render({0, static_cast<unsigned>(source.size())});
     }
+    detail::validate_output(output, result, options, headers);
     if (result.source == source) {
         throw std::runtime_error("没有可安全改写的内容，请检查所选变换和预处理配置");
-    }
-    // Resolve quoted includes relative to the actual output path as a compiler would.
-    detail::Translation validated(output, result.source, options, true);
-    if (validated.included_files() != headers) {
-        throw std::runtime_error("输入与输出解析到了不同的头文件，请将输出放在源文件的同一目录");
     }
     return result;
 }

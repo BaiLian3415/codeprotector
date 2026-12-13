@@ -2,6 +2,7 @@
 #include "protector.hpp"
 #include "version.hpp"
 
+#include <algorithm>
 #include <charconv>
 #include <iostream>
 #include <optional>
@@ -25,8 +26,12 @@ void print_usage(std::ostream& out) {
   codeprotector obfuscate 输入.cpp 输出.cpp [选项]
   codeprotector --version
 
-默认启用全部变换。输出为可直接编译的 C++ 源码，不覆盖已有文件。
-  --passes rename,cfg,literals,comments   只启用指定变换，用逗号分隔
+默认启用五项变换。输出为可直接编译的 C++ 源码，不覆盖已有文件。
+  --passes rename,aliases,cfg,literals,comments
+                                         依次为变量改名、局部类型别名改名、控制流、
+                                         字面量和注释清理。只启用列出的变换
+  --keep 名称                            保留指定的变量名或类型别名，可重复
+  --compact                              额外压缩同行空白，保留换行并核对词法单元
   --cfg-depth N                          CFG 路由层数 0 到 16，默认 8，0 为原分派方式
   --seed N                               固定无符号 64 位种子以复现结果
   --std c++17|c++20|c++23                指定 C++ 标准，默认 c++17
@@ -36,15 +41,17 @@ void print_usage(std::ostream& out) {
 示例
   codeprotector obfuscate main.cpp main.obf.cpp --seed 42
   codeprotector obfuscate main.cpp main.obf.cpp --passes rename,cfg --cfg-depth 16
+  codeprotector obfuscate branches.cpp demo.cpp --keep label --compact --seed 42
 )";
 }
 
 void select_passes(cp::Options& options, std::string_view list) {
-    options.rename = options.cfg = options.literals = options.comments = false;
+    options.rename = options.aliases = options.cfg = options.literals = options.comments = false;
     for (;;) {
         const auto comma = list.find(',');
         const auto name = list.substr(0, comma);
         if (name == "rename" && !options.rename) options.rename = true;
+        else if (name == "aliases" && !options.aliases) options.aliases = true;
         else if (name == "cfg" && !options.cfg) options.cfg = true;
         else if (name == "literals" && !options.literals) options.literals = true;
         else if (name == "comments" && !options.comments) options.comments = true;
@@ -54,16 +61,30 @@ void select_passes(cp::Options& options, std::string_view list) {
     }
 }
 
+bool identifier(std::string_view name) {
+    // Accept UTF-8 names verbatim. Match declaration spellings, never patterns.
+    if (name.empty() || (name.front() >= '0' && name.front() <= '9')) return false;
+    return std::all_of(name.begin(), name.end(), [](unsigned char c) {
+        return c == '_' || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+               (c >= '0' && c <= '9') || c >= 128;
+    });
+}
+
 cp::Options parse_options(const std::vector<fs::path>& args) {
     cp::Options options;
     bool passes_set = false, std_set = false, depth_set = false;
     std::optional<std::uint64_t> seed;
-    for (std::size_t i = 4; i < args.size(); i += 2) {
-        if (i + 1 >= args.size() || args[i + 1].empty()) {
+    for (std::size_t i = 4; i < args.size();) {
+        const auto& option = args[i++];
+        if (option == "--compact") {
+            if (options.compact) throw std::invalid_argument("--compact 不能重复");
+            options.compact = true;
+            continue;
+        }
+        if (i >= args.size() || args[i].empty()) {
             throw std::invalid_argument("选项缺少参数");
         }
-        const auto& option = args[i];
-        const auto value = args[i + 1].u8string();
+        const auto value = args[i++].u8string();
         if (option == "--seed" && !seed) {
             std::uint64_t n = 0;
             const auto* end = value.data() + value.size();
@@ -82,6 +103,10 @@ cp::Options parse_options(const std::vector<fs::path>& args) {
         } else if (option == "--passes" && !passes_set) {
             select_passes(options, value);
             passes_set = true;
+        } else if (option == "--keep") {
+            if (!identifier(value) || !options.keep.insert(value).second) {
+                throw std::invalid_argument("--keep 需要一个不重复的标识符");
+            }
         } else if (option == "--std" && !std_set) {
             if (value != "c++17" && value != "c++20" && value != "c++23") {
                 throw std::invalid_argument("仅支持 c++17、c++20 和 c++23");
@@ -99,6 +124,9 @@ cp::Options parse_options(const std::vector<fs::path>& args) {
     }
     if (depth_set && !options.cfg) {
         throw std::invalid_argument("--cfg-depth 需要在 --passes 中启用 cfg");
+    }
+    if (!options.keep.empty() && !options.rename && !options.aliases) {
+        throw std::invalid_argument("--keep 需要在 --passes 中启用 rename 或 aliases");
     }
     if (seed) {
         options.seed = *seed;
@@ -137,7 +165,10 @@ int run(const std::vector<fs::path>& args) {
     std::cout << "混淆完成，已通过 Clang 语法检查。种子 " << options.seed
               << "\n重命名 " << result.symbols << "，CFG 区域 " << result.regions
               << "，字面量 " << result.literals << "，移除注释 " << result.comments << "\n";
-    if (result.regions && options.cfg_depth) {
+    if (result.switches) std::cout << "重排 switch " << result.switches << "\n";
+    if (result.aliases) std::cout << "类型别名改名 " << result.aliases << "\n";
+    if (options.compact) std::cout << "压缩空白 " << result.compacted_bytes << " 字节\n";
+    if (result.regions > result.switches && options.cfg_depth) {
         std::cout << "CFG 路由深度 " << options.cfg_depth << "，每个路由图的路径组合数 "
                   << (1ull << options.cfg_depth) << "\n";
     }

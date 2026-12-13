@@ -28,20 +28,26 @@ struct Token {
 
 struct FlowSite {
     CXCursor cursor;
-    bool function_body;
+    bool allow_single;
 };
 
 class Translation {
 public:
+    enum class Stage { input, compact, validate };
     Translation(const std::filesystem::path& path, const std::string& source,
-                const Options& options, bool validating);
+                const Options& options, Stage stage);
     CXTranslationUnit get() const { return unit_.get(); }
+    Stage stage() const { return stage_; }
     std::vector<std::string> included_files() const;
 
 private:
+    Stage stage_;
     std::unique_ptr<void, decltype(&clang_disposeIndex)> index_;
     std::unique_ptr<CXTranslationUnitImpl, decltype(&clang_disposeTranslationUnit)> unit_;
 };
+
+void validate_output(const std::filesystem::path& path, Result& result, const Options& options,
+                     const std::vector<std::string>& headers);
 
 std::string spelling(CXCursor cursor);
 std::vector<CXCursor> children(CXCursor parent);
@@ -58,6 +64,7 @@ public:
     const std::string& source;
     std::vector<Token> tokens;
     std::vector<FlowSite> statements;
+    std::unordered_set<unsigned> bindings;
     std::unordered_set<unsigned> external_references;
     std::unordered_set<std::string> macro_names;
 

@@ -89,7 +89,18 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $deep = & .\build\deep.exe
           if ($LASTEXITCODE -ne 0 -or $deep -ne $result) { throw 'Incorrect maximum-depth output' }
-          $checksums = foreach ($name in 'codeprotector.exe','libclang.dll','examples/fibonacci.exe','examples/fibonacci.obf.cpp','examples/fibonacci.deep.cpp') {
+          & .\dist\codeprotector.exe obfuscate dist/examples/branches.cpp dist/examples/branches.obf.cpp --cfg-depth 4 --seed 42 --keep label --compact
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & $env:CP_CLANGXX -std=c++17 -O2 dist/examples/branches.obf.cpp -o dist/examples/branches.exe
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $scores = & .\dist\examples\branches.exe
+          if ($LASTEXITCODE -ne 0 -or ($scores -join ',') -ne 'A=15,B=26,C=30') { throw 'Incorrect branch output' }
+          $files = @(
+            'codeprotector.exe', 'libclang.dll',
+            'examples/fibonacci.exe', 'examples/fibonacci.obf.cpp', 'examples/fibonacci.deep.cpp',
+            'examples/branches.exe', 'examples/branches.obf.cpp'
+          )
+          $checksums = foreach ($name in $files) {
             $hash = (Get-FileHash "dist/$name" -Algorithm SHA256).Hash
             "$hash  $name"
           }

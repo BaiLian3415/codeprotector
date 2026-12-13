@@ -15,7 +15,7 @@ std::string hex(std::uint64_t value);
 // edits to names, literals and nested statements without reparsing fragments.
 class Rewrite {
 public:
-    Rewrite(Syntax& syntax, std::uint64_t seed);
+    Rewrite(Syntax& syntax, const Options& options);
     std::string render(Span span) const;
     void replace(Span span, std::string replacement);
     std::string name();

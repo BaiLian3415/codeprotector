@@ -4,6 +4,7 @@
 #include <exception>
 #include <limits>
 #include <stdexcept>
+#include <unordered_map>
 #include <utility>
 
 #ifdef _WIN32
@@ -59,6 +60,13 @@ struct TokenList {
     CXTranslationUnit unit;
     CXToken* data = nullptr;
     unsigned size = 0;
+    TokenList(CXTranslationUnit tu, CXFile file, unsigned length) : unit(tu) {
+        const auto first = clang_getLocationForOffset(unit, file, 0);
+        const auto last = clang_getLocationForOffset(unit, file, length);
+        clang_tokenize(unit, clang_getRange(first, last), &data, &size);
+    }
+    TokenList(const TokenList&) = delete;
+    TokenList& operator=(const TokenList&) = delete;
     ~TokenList() { if (data) clang_disposeTokens(unit, data, size); }
 };
 
@@ -77,8 +85,8 @@ unsigned directive_end(const std::string& source, unsigned start) {
 }  // namespace
 
 Translation::Translation(const fs::path& path, const std::string& source,
-                         const Options& options, bool validating)
-    : index_(clang_createIndex(0, 0), clang_disposeIndex),
+                         const Options& options, Stage stage)
+    : stage_(stage), index_(clang_createIndex(0, 0), clang_disposeIndex),
       unit_(nullptr, clang_disposeTranslationUnit) {
     if (!index_) throw std::runtime_error("无法初始化 libclang");
     // No shell invocation or arbitrary compiler options. Parse the supplied bytes
@@ -96,11 +104,12 @@ Translation::Translation(const fs::path& path, const std::string& source,
     CXTranslationUnit raw = nullptr;
     const auto status = clang_parseTranslationUnit2(
         index_.get(), filename.c_str(), argv.data(), static_cast<int>(argv.size()), &main_file, 1,
-        validating ? CXTranslationUnit_None : CXTranslationUnit_DetailedPreprocessingRecord, &raw);
+        stage == Stage::validate ? CXTranslationUnit_None : CXTranslationUnit_DetailedPreprocessingRecord,
+        &raw);
     unit_.reset(raw);
-    const std::string stage = validating ? "混淆结果检查失败" : "输入源码解析失败";
+    const std::string message_prefix = stage == Stage::input ? "输入源码解析失败" : "混淆结果检查失败";
     if (status != CXError_Success || !unit_) {
-        throw std::runtime_error(stage + "，请检查 libclang 和源文件路径");
+        throw std::runtime_error(message_prefix + "，请检查 libclang 和源文件路径");
     }
     for (unsigned i = 0, n = clang_getNumDiagnostics(raw); i < n; ++i) {
         std::unique_ptr<void, decltype(&clang_disposeDiagnostic)> diagnostic(
@@ -108,7 +117,7 @@ Translation::Translation(const fs::path& path, const std::string& source,
         if (clang_getDiagnosticSeverity(diagnostic.get()) >= CXDiagnostic_Error) {
             const auto message = take(clang_formatDiagnostic(diagnostic.get(),
                                                               clang_defaultDiagnosticDisplayOptions()));
-            throw std::runtime_error(stage + "，" + message);
+            throw std::runtime_error(message_prefix + "，" + message);
         }
     }
 }
@@ -148,11 +157,15 @@ std::vector<CXCursor> children(CXCursor parent) {
     return result;
 }
 
-unsigned Syntax::offset(CXSourceLocation loc) const {
+static unsigned file_offset(CXSourceLocation loc, CXFile expected) {
     CXFile file = nullptr;
     unsigned off = 0;
     clang_getExpansionLocation(loc, &file, nullptr, nullptr, &off);
-    return file && clang_File_isEqual(file, file_) ? off : missing;
+    return file && clang_File_isEqual(file, expected) ? off : missing;
+}
+
+unsigned Syntax::offset(CXSourceLocation loc) const {
+    return file_offset(loc, file_);
 }
 
 unsigned Syntax::location(CXCursor cursor) const {
@@ -188,8 +201,14 @@ void Syntax::inspect(CXCursor c, CXCursor parent) {
     case CXCursor_PreprocessingDirective:
         freeze(extent(c));
         break;
+    case CXCursor_StringLiteral:
+        // A static_assert message is an unevaluated string. Numeric escapes
+        // are forbidden, including in every token of a concatenated message.
+        if (parent.kind == CXCursor_StaticAssert) freeze(extent(c));
+        break;
     case CXCursor_DeclRefExpr:
     case CXCursor_VariableRef:
+    case CXCursor_TypeRef:
         // A macro or an included fragment can read a local without spelling it
         // anywhere in the main file after the declaration.
         if (!clang_Location_isFromMainFile(clang_getCursorLocation(c))) {
@@ -197,13 +216,28 @@ void Syntax::inspect(CXCursor c, CXCursor parent) {
             if (target != missing) external_references.insert(target);
         }
         break;
+    case CXCursor_UnexposedDecl:
+        // libclang reports both a structured binding and its individual
+        // names as unexposed declarations. Only trust a child of the list.
+        if (parent.kind == CXCursor_UnexposedDecl) {
+            const auto bracket = location(parent);
+            const auto name = location(c);
+            const auto span = extent(c);
+            if (bracket < name && span && span.begin == name && source[bracket] == '[') {
+                bindings.insert(name);
+            }
+        }
+        break;
     case CXCursor_CompoundStmt:
+    case CXCursor_SwitchStmt:
     case CXCursor_IfStmt:
     case CXCursor_WhileStmt:
     case CXCursor_ForStmt:
+    case CXCursor_CXXForRangeStmt:
     case CXCursor_DoStmt:
         statements.push_back({c, c.kind == CXCursor_CompoundStmt &&
-                                (clang_isDeclaration(parent.kind) || parent.kind == CXCursor_LambdaExpr)});
+                                (clang_isDeclaration(parent.kind) || parent.kind == CXCursor_LambdaExpr ||
+                                 parent.kind == CXCursor_CXXForRangeStmt || parent.kind == CXCursor_ForStmt)});
         break;
     default:
         break;
@@ -214,13 +248,17 @@ Syntax::Syntax(const Translation& unit, const fs::path& path, const std::string&
     : source(text), file_(clang_getFile(unit.get(), path.u8string().c_str())) {
     if (!file_) throw std::runtime_error("无法定位主源文件");
     const auto tu = unit.get();
-    const auto first = clang_getLocationForOffset(tu, file_, 0);
-    const auto last = clang_getLocationForOffset(tu, file_, static_cast<unsigned>(source.size()));
-    TokenList raw{tu};
-    clang_tokenize(tu, clang_getRange(first, last), &raw.data, &raw.size);
-    if (raw.size > 1'000'000) throw std::runtime_error("源文件的词法单元超过 100 万个");
-    std::vector<CXCursor> cursors(raw.size);
-    if (raw.size) clang_annotateTokens(tu, raw.data, raw.size, cursors.data());
+    TokenList raw(tu, file_, static_cast<unsigned>(source.size()));
+    const bool spacing = unit.stage() == Translation::Stage::compact;
+    if (raw.size > 1'000'000) {
+        throw std::runtime_error(spacing ? "压缩前的输出超过 100 万个词法单元，请移除 --compact" :
+                                           "源文件的词法单元超过 100 万个");
+    }
+    // Spacing only needs token boundaries and preprocessing ranges. Avoid
+    // annotating every generated state and walking the entire expanded AST.
+    std::vector<CXCursor> cursors(spacing ? 0u : raw.size);
+    if (!cursors.empty()) clang_annotateTokens(tu, raw.data, raw.size, cursors.data());
+    const auto empty = clang_getNullCursor();
     tokens.reserve(raw.size);
     for (unsigned i = 0; i < raw.size; ++i) {
         const auto range = clang_getTokenExtent(tu, raw.data[i]);
@@ -230,7 +268,8 @@ Syntax::Syntax(const Translation& unit, const fs::path& path, const std::string&
             throw std::runtime_error("无法定位源文件中的词法单元");
         }
         auto spelling = std::string_view(source).substr(begin, end - begin);
-        tokens.push_back({{begin, end}, spelling, clang_getTokenKind(raw.data[i]), cursors[i]});
+        tokens.push_back({{begin, end}, spelling, clang_getTokenKind(raw.data[i]),
+                          spacing ? empty : cursors[i]});
     }
 
     std::unique_ptr<CXSourceRangeList, decltype(&clang_disposeSourceRangeList)> skipped(
@@ -241,24 +280,154 @@ Syntax::Syntax(const Translation& unit, const fs::path& path, const std::string&
             freeze({offset(clang_getRangeStart(range)), offset(clang_getRangeEnd(range))});
         }
     }
-    for (const auto& t : tokens) {
+    // With both an init-statement and a declared condition libclang can
+    // annotate all initializer names as the surrounding statement. Recover
+    // only exact declaration or reference locations exposed by the AST.
+    std::unordered_map<unsigned, Token*> initializers;
+    for (auto& t : tokens) {
         if (!t.frozen && (t.text == "#" || t.text == "%:")) {
             freeze({t.span.begin, directive_end(source, t.span.begin)});
         }
+        if (!t.frozen && t.kind == CXToken_Identifier &&
+            (t.cursor.kind == CXCursor_IfStmt || t.cursor.kind == CXCursor_SwitchStmt ||
+             t.cursor.kind == CXCursor_ForStmt)) {
+            initializers.emplace(t.span.begin, &t);
+        }
     }
+    const auto recover = [&](CXCursor c, unsigned pos) {
+        const auto it = initializers.find(pos);
+        if (it == initializers.end() || it->second->frozen ||
+            !clang_Location_isFromMainFile(clang_getCursorLocation(c))) return;
+        auto& token = *it->second;
+        const bool reference = c.kind == CXCursor_DeclRefExpr || c.kind == CXCursor_TypeRef;
+        if (reference) {
+            const auto span = extent(c);
+            if (span.begin != pos || span.end != token.span.end) return;
+        } else if (c.kind != CXCursor_VarDecl && c.kind != CXCursor_TypedefDecl &&
+                   c.kind != CXCursor_TypeAliasDecl && c.kind != CXCursor_UnexposedDecl) return;
+        if (spelling(reference ? clang_getCursorReferenced(c) : c) != token.text) return;
+        token.cursor = c;
+        initializers.erase(it);
+    };
     visit(clang_getTranslationUnitCursor(tu), [&](CXCursor c, CXCursor parent) {
+        if (spacing) {
+            if (clang_isPreprocessing(c.kind) && location(c) != missing) inspect(c, parent);
+            return CXChildVisit_Continue;
+        }
         if (c.kind == CXCursor_MacroDefinition) macro_names.insert(spelling(c));
-        if (location(c) != missing) {
+        const auto pos = location(c);
+        if (pos != missing) {
+            if (!initializers.empty()) {
+                recover(c, pos);
+                if (c.kind == CXCursor_DeclRefExpr || c.kind == CXCursor_TypeRef) {
+                    const auto declaration = clang_getCursorReferenced(c);
+                    recover(declaration, location(declaration));
+                }
+            }
             inspect(c, parent);
         } else if (parent.kind == CXCursor_TranslationUnit) {
             // Skip unrelated top-level header declarations. Within a main-file
             // function, walk non-editable children to find uses inside #include.
             return CXChildVisit_Continue;
-        } else if (c.kind == CXCursor_DeclRefExpr || c.kind == CXCursor_VariableRef) {
+        } else if (c.kind == CXCursor_DeclRefExpr || c.kind == CXCursor_VariableRef ||
+                   c.kind == CXCursor_TypeRef) {
             inspect(c, parent);
         }
         return CXChildVisit_Recurse;
     });
+}
+
+namespace {
+
+bool need_space(const Token& left, const Token& right) {
+    // Avoid joining words, literal prefixes and suffixes, operators, comment
+    // openers, digraphs and pp-numbers such as "0x1e + 2".
+    const bool a = left.kind == CXToken_Punctuation;
+    const bool b = right.kind == CXToken_Punctuation;
+    if (!a && !b) return true;
+    if (a && b) {
+        const auto delimiter = [](std::string_view s) {
+            return s.size() == 1 && std::string_view("(){}[],;").find(s[0]) != s.npos;
+        };
+        return !delimiter(left.text) && !delimiter(right.text);
+    }
+    if (left.kind == CXToken_Literal) {
+        if (right.text.front() == '.') return true;
+        if ((right.text.front() == '+' || right.text.front() == '-') &&
+            std::string_view("eEpP").find(left.text.back()) != left.text.npos) return true;
+    }
+    return right.kind == CXToken_Literal && left.text.back() == '.';
+}
+
+void compact(const Syntax& syntax, std::string& output, std::vector<Span>& expected) {
+    const auto source = std::string_view(syntax.source);
+    output.reserve(source.size());
+    expected.reserve(syntax.tokens.size());
+    unsigned pos = 0;
+    const Token* left = nullptr;
+    for (const auto& token : syntax.tokens) {
+        const auto gap = source.substr(pos, token.span.begin - pos);
+        if (left && !gap.empty() && !left->frozen && !token.frozen &&
+            left->kind != CXToken_Comment && token.kind != CXToken_Comment &&
+            gap.find_first_not_of(" \t") == gap.npos) {
+            if (need_space(*left, token)) output += ' ';
+        } else {
+            output += gap;
+        }
+        const auto start = static_cast<unsigned>(output.size());
+        output += token.text;
+        expected.push_back({start, static_cast<unsigned>(output.size())});
+        pos = token.span.end;
+        left = &token;
+    }
+    output += source.substr(pos);
+}
+
+void check_boundaries(const Translation& unit, const fs::path& path, unsigned size,
+                      const std::vector<Span>& expected) {
+    // Every token was copied byte for byte. Verify that re-lexing still finds
+    // exactly those boundaries, including tokens in unused preprocessor arms.
+    constexpr auto failure = "空白压缩改变了词法单元边界，请移除 --compact";
+    const auto tu = unit.get();
+    const auto file = clang_getFile(tu, path.u8string().c_str());
+    if (!file) throw std::runtime_error(failure);
+    TokenList raw(tu, file, size);
+    if (raw.size != expected.size()) throw std::runtime_error(failure);
+    for (unsigned i = 0; i < raw.size; ++i) {
+        const auto range = clang_getTokenExtent(tu, raw.data[i]);
+        if (file_offset(clang_getRangeStart(range), file) != expected[i].begin ||
+            file_offset(clang_getRangeEnd(range), file) != expected[i].end) {
+            throw std::runtime_error(failure);
+        }
+    }
+}
+
+}  // namespace
+
+void validate_output(const fs::path& path, Result& result, const Options& options,
+                     const std::vector<std::string>& headers) {
+    // Quoted includes must resolve relative to the actual output location.
+    const auto check_headers = [&](const Translation& unit) {
+        if (unit.included_files() != headers) {
+            throw std::runtime_error("输入与输出解析到了不同的头文件，请将输出放在源文件的同一目录");
+        }
+    };
+    std::vector<Span> expected;
+    if (options.compact) {
+        std::string before;
+        before.swap(result.source);
+        Translation unit(path, before, options, Translation::Stage::compact);
+        check_headers(unit);
+        Syntax syntax(unit, path, before);
+        compact(syntax, result.source, expected);
+        result.compacted_bytes = before.size() - result.source.size();
+        if (!result.compacted_bytes) return;
+    }
+    Translation validated(path, result.source, options, Translation::Stage::validate);
+    check_headers(validated);
+    if (options.compact) {
+        check_boundaries(validated, path, static_cast<unsigned>(result.source.size()), expected);
+    }
 }
 
 }  // namespace cp::detail
