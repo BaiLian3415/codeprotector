@@ -8,6 +8,7 @@
 #include <climits>
 #include <memory>
 #include <stdexcept>
+#include <string_view>
 
 namespace cp {
 namespace {
@@ -22,11 +23,29 @@ auto checked(T* ptr, D deleter, const char* error) {
     return std::unique_ptr<T, D>(ptr, deleter);
 }
 
-auto pem_input(const Bytes& pem) {
+// OpenSSL's PEM readers can skip a preamble or stop after the first key.
+auto pem_input(const Bytes& pem, const char* label) {
     if (pem.empty() || pem.size() > INT_MAX) {
         throw std::runtime_error("密钥文件大小无效");
     }
-    return checked(BIO_new_mem_buf(pem.data(), static_cast<int>(pem.size())),
+    std::string_view text(reinterpret_cast<const char*>(pem.data()), pem.size());
+    constexpr auto whitespace = " \t\r\n";
+    const auto first = text.find_first_not_of(whitespace);
+    if (first == std::string_view::npos) {
+        throw std::runtime_error("密钥文件为空");
+    }
+    text.remove_prefix(first);
+    text = text.substr(0, text.find_last_not_of(whitespace) + 1);
+    const auto begin = std::string("-----BEGIN ") + label + "-----";
+    const auto end = std::string("-----END ") + label + "-----";
+    // A Base64 body cannot contain a hyphen or another PEM boundary.
+    if (text.size() <= begin.size() + end.size() || text.substr(0, begin.size()) != begin ||
+        text.substr(text.size() - end.size()) != end ||
+        text.find('-', begin.size()) != text.size() - end.size() ||
+        text.find('\0') != std::string_view::npos) {
+        throw std::runtime_error("密钥文件须仅包含一个对应类型的 PEM 块");
+    }
+    return checked(BIO_new_mem_buf(text.data(), static_cast<int>(text.size())),
                    BIO_free, "无法读取密钥");
 }
 
@@ -44,10 +63,26 @@ int no_prompt(char*, int, int, void*) {
     return -1;
 }
 
+template <typename Decode, typename Free>
+auto read_pem_key(const Bytes& pem, const char* label, Decode decode, Free free_key) {
+    auto bio = pem_input(pem, label);
+    unsigned char* raw = nullptr;
+    long size = 0;
+    if (PEM_bytes_read_bio(&raw, &size, nullptr, label, bio.get(), no_prompt, nullptr) != 1) {
+        throw std::runtime_error("无法读取 PEM 密钥");
+    }
+    const auto free_der = [](unsigned char* data) { OPENSSL_free(data); };
+    const std::unique_ptr<unsigned char, decltype(free_der)> der(raw, free_der);
+    const unsigned char* cursor = der.get();
+    auto key = checked(decode(nullptr, &cursor, size), free_key, "无法解析密钥");
+    if (cursor != der.get() + size) {
+        throw std::runtime_error("密钥编码中包含多余数据");
+    }
+    return key;
+}
+
 auto read_public_key(const Bytes& pem) {
-    auto bio = pem_input(pem);
-    auto key = checked(PEM_read_bio_PUBKEY(bio.get(), nullptr, no_prompt, nullptr),
-                       EVP_PKEY_free, "无法读取 PEM 公钥");
+    auto key = read_pem_key(pem, PEM_STRING_PUBLIC, d2i_PUBKEY, EVP_PKEY_free);
     if (EVP_PKEY_is_a(key.get(), "ED25519") != 1) {
         throw std::runtime_error("需要 Ed25519 公钥");
     }
@@ -105,9 +140,7 @@ KeyPair generate_keys(const std::string& password) {
 }
 
 Bytes sign(const Bytes& data, const Bytes& private_pem, const std::string& password) {
-    auto bio = pem_input(private_pem);
-    auto encrypted = checked(PEM_read_bio_PKCS8(bio.get(), nullptr, no_prompt, nullptr),
-                             X509_SIG_free, "需要加密的 PKCS#8 私钥");
+    auto encrypted = read_pem_key(private_pem, PEM_STRING_PKCS8, d2i_X509_SIG, X509_SIG_free);
     auto info = checked(
         PKCS8_decrypt(encrypted.get(), password.data(), static_cast<int>(password.size())),
         PKCS8_PRIV_KEY_INFO_free, "私钥密码错误或文件损坏");

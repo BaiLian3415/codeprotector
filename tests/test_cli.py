@@ -244,6 +244,55 @@ class CommandTests(unittest.TestCase):
         self.invoke(*replaced)
         self.invoke(*replaced, "--fingerprint", pin, status=1)
 
+    def test_single_pem_key_required(self):
+        def invalid_pems(pem, other):
+            lines = pem.splitlines()
+            begin, end = lines[0], lines[-1]
+            encoded = base64.b64encode(pem_der(pem) * 2)
+            payload = [encoded[i:i + 64] for i in range(0, len(encoded), 64)]
+            return {
+                "leading text": b"unexpected text\n" + pem,
+                "trailing text": pem + b"unexpected text\n",
+                "repeated key": pem + pem,
+                "mixed labels": pem + other,
+                "nested block": begin + b"\n" + other + pem,
+                "embedded NUL": pem.replace(b"\n", b"\n\x00", 1),
+                "two DER objects": b"\n".join([begin, *payload, end, b""]),
+            }
+
+        key, pub, sig = (self.root / name for name in ("key.pem", "pub.pem", "data.sig"))
+        self.invoke("keygen", key, pub, password=PASSWORD)
+        self.invoke("sign", self.source, key, sig, password=PASSWORD)
+        private_pem, public_pem = key.read_bytes(), pub.read_bytes()
+        fingerprint = self.invoke("fingerprint", pub)
+        pin = fingerprint.strip().decode("ascii")
+        verify = ("verify", self.source, pub, sig)
+
+        for case, invalid in invalid_pems(public_pem, private_pem).items():
+            with self.subTest(key="public", case=case):
+                pub.write_bytes(invalid)
+                self.assertEqual(self.invoke("fingerprint", pub, status=3), b"")
+                self.invoke(*verify, status=3)
+                self.invoke(*verify, "--fingerprint", pin, status=3)
+
+        for index, (case, invalid) in enumerate(invalid_pems(private_pem, public_pem).items()):
+            with self.subTest(key="private", case=case):
+                key.write_bytes(invalid)
+                rejected_signature = self.root / f"rejected-{index}.sig"
+                self.invoke("sign", self.source, key, rejected_signature, password=PASSWORD, status=3)
+                self.assertFalse(rejected_signature.exists())
+
+        for padding in (False, True):
+            with self.subTest(surrounding_whitespace=padding):
+                for path, pem in ((key, private_pem), (pub, public_pem)):
+                    crlf = b"\r\n".join(pem.splitlines())
+                    path.write_bytes(b" \t\r\n" + crlf + b"\r\n\t " if padding else crlf)
+                self.assertEqual(self.invoke("fingerprint", pub), fingerprint)
+                self.invoke(*verify, "--fingerprint", pin)
+                accepted_signature = self.root / f"accepted-{padding}.sig"
+                self.invoke("sign", self.source, key, accepted_signature, password=PASSWORD)
+                self.assertEqual(accepted_signature.read_bytes(), sig.read_bytes())
+
     def test_signatures(self):
         key, pub, sig = (self.root / name for name in ("key.pem", "pub.pem", "data.sig"))
         self.invoke("keygen", key, pub, password=PASSWORD)
