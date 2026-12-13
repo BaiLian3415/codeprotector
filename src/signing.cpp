@@ -3,6 +3,7 @@
 #include <openssl/evp.h>
 #include <openssl/pem.h>
 #include <openssl/pkcs12.h>
+#include <openssl/x509.h>
 
 #include <climits>
 #include <memory>
@@ -30,7 +31,7 @@ auto pem_input(const Bytes& pem) {
                    BIO_free, "无法读取密钥");
 }
 
-Bytes pem_bytes(BIO* bio) {
+Bytes bio_bytes(BIO* bio) {
     char* data = nullptr;
     const long size = BIO_get_mem_data(bio, &data);
     if (size <= 0) {
@@ -42,6 +43,37 @@ Bytes pem_bytes(BIO* bio) {
 // Reject unexpected PEM-level encryption without triggering an OpenSSL prompt.
 int no_prompt(char*, int, int, void*) {
     return -1;
+}
+
+auto read_public_key(const Bytes& pem) {
+    auto bio = pem_input(pem);
+    auto key = checked(PEM_read_bio_PUBKEY(bio.get(), nullptr, no_prompt, nullptr),
+                       EVP_PKEY_free, "无法读取 PEM 公钥");
+    if (EVP_PKEY_is_a(key.get(), "ED25519") != 1) {
+        throw std::runtime_error("需要 Ed25519 公钥");
+    }
+    return key;
+}
+
+// Hash the canonical SubjectPublicKeyInfo, independent of PEM line endings.
+std::string spki_fingerprint(EVP_PKEY* key) {
+    auto bio = checked(BIO_new(BIO_s_mem()), BIO_free, "无法分配公钥缓冲区");
+    if (i2d_PUBKEY_bio(bio.get(), key) != 1) {
+        throw std::runtime_error("无法编码公钥");
+    }
+    const auto der = bio_bytes(bio.get());
+    unsigned char digest[32];
+    if (EVP_Digest(der.data(), der.size(), digest, nullptr, EVP_sha256(), nullptr) != 1) {
+        throw std::runtime_error("无法计算 SHA-256 公钥指纹");
+    }
+    constexpr char hex[] = "0123456789abcdef";
+    std::string result;
+    result.reserve(2 * sizeof(digest));
+    for (auto byte : digest) {
+        result += hex[byte >> 4];
+        result += hex[byte & 15];
+    }
+    return result;
 }
 
 const unsigned char* message(const Bytes& data) {
@@ -67,7 +99,7 @@ KeyPair generate_keys(const std::string& password) {
         PEM_write_bio_PUBKEY(pub.get(), key.get()) != 1) {
         throw std::runtime_error("无法导出 PEM 密钥");
     }
-    return {pem_bytes(priv.get()), pem_bytes(pub.get())};
+    return {bio_bytes(priv.get()), bio_bytes(pub.get())};
 }
 
 Bytes sign(const Bytes& data, const Bytes& private_pem, const std::string& password) {
@@ -93,15 +125,18 @@ Bytes sign(const Bytes& data, const Bytes& private_pem, const std::string& passw
     return signature;
 }
 
-bool verify(const Bytes& data, const Bytes& public_pem, const Bytes& signature) {
+std::string fingerprint(const Bytes& public_pem) {
+    return spki_fingerprint(read_public_key(public_pem).get());
+}
+
+bool verify(const Bytes& data, const Bytes& public_pem, const Bytes& signature,
+            const std::string& expected_fingerprint) {
     if (signature.size() != signature_size) {
         return false;
     }
-    auto bio = pem_input(public_pem);
-    auto key = checked(PEM_read_bio_PUBKEY(bio.get(), nullptr, no_prompt, nullptr),
-                       EVP_PKEY_free, "无法读取 PEM 公钥");
-    if (EVP_PKEY_is_a(key.get(), "ED25519") != 1) {
-        throw std::runtime_error("需要 Ed25519 公钥");
+    auto key = read_public_key(public_pem);
+    if (!expected_fingerprint.empty() && spki_fingerprint(key.get()) != expected_fingerprint) {
+        return false;
     }
     auto ctx = checked(EVP_MD_CTX_new(), EVP_MD_CTX_free, "无法分配验签上下文");
     if (EVP_DigestVerifyInit(ctx.get(), nullptr, nullptr, nullptr, key.get()) != 1) {

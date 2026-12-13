@@ -1,5 +1,12 @@
 cmake_minimum_required(VERSION 3.20)
-project(CodeProtector VERSION 1.0.0 LANGUAGES CXX)
+set(version_header "${CMAKE_CURRENT_SOURCE_DIR}/src/version.hpp")
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${version_header}")
+file(STRINGS "${version_header}" version_line REGEX "^#define CODEPROTECTOR_VERSION ")
+string(REGEX MATCH "[0-9]+[.][0-9]+[.][0-9]+" cp_version "${version_line}")
+if(NOT cp_version)
+    message(FATAL_ERROR "Invalid version in src/version.hpp")
+endif()
+project(CodeProtector VERSION "${cp_version}" LANGUAGES CXX)
 
 if(VCPKG_TARGET_TRIPLET MATCHES "-windows-static$")
     set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")

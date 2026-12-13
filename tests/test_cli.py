@@ -1,7 +1,10 @@
 """Run with python3 tests/test_cli.py /path/to/codeprotector."""
 
+import base64
+import hashlib
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import sys
@@ -43,9 +46,18 @@ class CommandTests(unittest.TestCase):
         self.assertNotIn(MARKER, output)
         self.assertNotIn(b"-----BEGIN ENCRYPTED PRIVATE KEY", output)
         self.assertEqual(result.returncode, status, (args, output))
+        return result.stdout.replace(b"\r\n", b"\n")
+
+    def test_version(self):
+        header = Path(__file__).resolve().parents[1] / "src" / "version.hpp"
+        version = re.search(rb'#define\s+CODEPROTECTOR_VERSION\s+"(\d+\.\d+\.\d+)"',
+                            header.read_bytes())
+        self.assertIsNotNone(version)
+        banner = b"CodeProtector " + version.group(1)
+        self.assertEqual(self.invoke("--version"), banner + b"\n")
+        self.assertIn(banner, self.invoke("--help"))
 
     def test_usage(self):
-        self.invoke("--help")
         self.invoke("verify", self.source, status=2)
         self.invoke("encrypt", self.source, "output", status=3)
         self.assertFalse((self.root / "output").exists())
@@ -131,6 +143,36 @@ class CommandTests(unittest.TestCase):
         self.invoke("keygen", key, self.source, password=PASSWORD, status=3)
         self.assertFalse(key.exists())
         self.assertEqual(self.source.read_bytes(), DATA)
+
+    def test_fingerprint(self):
+        pub = self.root / "pub.pem"
+        self.invoke("fingerprint", pub, status=3)
+        self.invoke("fingerprint", self.source, status=3)
+        self.invoke("keygen", "key.pem", pub, password=PASSWORD)
+        der = base64.b64decode(b"".join(pub.read_bytes().splitlines()[1:-1]), validate=True)
+        pin = hashlib.sha256(der).hexdigest()
+        self.assertEqual(self.invoke("fingerprint", pub), pin.encode() + b"\n")
+        pub.write_bytes(b"\r\n".join(pub.read_bytes().splitlines()) + b"\r\n")
+        self.assertEqual(self.invoke("fingerprint", pub), pin.encode() + b"\n")
+        self.invoke("sign", self.source, "key.pem", "data.sig", password=PASSWORD)
+        verify = ("verify", self.source, pub, "data.sig")
+        self.invoke(*verify, "--fingerprint", pin)
+        self.invoke(*verify, "--fingerprint", pin.upper())
+        wrong = pin[:-1] + ("0" if pin[-1] != "0" else "1")
+        self.invoke(*verify, "--fingerprint", wrong, status=1)
+        self.invoke(*verify, "--fingerprint", status=2)
+        self.invoke(*verify, "--unknown", pin, status=2)
+        for malformed in ("", pin[:-1], pin + "0", "z" + pin[1:]):
+            self.invoke(*verify, "--fingerprint", malformed, status=2)
+
+        # Replacing the file, signature and key together passes unpinned verification.
+        self.source.write_bytes(flipped(DATA, 0))
+        self.invoke(*verify, "--fingerprint", pin, status=1)
+        self.invoke("keygen", "other.key", "other.pem", password=PASSWORD)
+        self.invoke("sign", self.source, "other.key", "other.sig", password=PASSWORD)
+        replaced = ("verify", self.source, "other.pem", "other.sig")
+        self.invoke(*replaced)
+        self.invoke(*replaced, "--fingerprint", pin, status=1)
 
     def test_signatures(self):
         key, pub, sig = (self.root / name for name in ("key.pem", "pub.pem", "data.sig"))

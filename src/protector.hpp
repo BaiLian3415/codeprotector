@@ -20,6 +20,8 @@ struct KeyPair {
 
 KeyPair generate_keys(const std::string& password);
 Bytes sign(const Bytes& data, const Bytes& private_pem, const std::string& password);
-bool verify(const Bytes& data, const Bytes& public_pem, const Bytes& signature);
+std::string fingerprint(const Bytes& public_pem);
+bool verify(const Bytes& data, const Bytes& public_pem, const Bytes& signature,
+            const std::string& expected_fingerprint = {});
 
 }  // namespace cp

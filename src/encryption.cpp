@@ -18,7 +18,7 @@ constexpr std::array<unsigned char, 8> magic{'C', 'P', 'R', 'O', 'T', 'E', 'C', 
 constexpr int salt_size = 16;
 constexpr int nonce_size = 12;
 constexpr int tag_size = 16;
-constexpr int header_size = magic.size() + salt_size + nonce_size;
+constexpr int header_size = static_cast<int>(magic.size()) + salt_size + nonce_size;
 static_assert(header_size + tag_size == envelope_size);
 
 struct Key {

@@ -1,4 +1,5 @@
 #include "files.hpp"
+#include "version.hpp"
 
 #include <openssl/crypto.h>
 #include <openssl/evp.h>
@@ -20,18 +21,38 @@ namespace fs = std::filesystem;
 
 constexpr std::size_t pem_limit = 64 * 1024;
 constexpr std::size_t max_password = 1023;
-constexpr auto usage = R"(CodeProtector 1.0  |  单文件加密和签名
+constexpr auto usage = "CodeProtector " CODEPROTECTOR_VERSION R"(  |  单文件加密和签名
 
+  codeprotector --version
   codeprotector encrypt 原文件 密文 [--password-stdin]
   codeprotector decrypt 密文 还原文件 [--password-stdin]
   codeprotector keygen 私钥.pem 公钥.pem [--password-stdin]
   codeprotector sign 文件 私钥.pem 签名.sig [--password-stdin]
-  codeprotector verify 文件 公钥.pem 签名.sig
+  codeprotector fingerprint 公钥.pem
+  codeprotector verify 文件 公钥.pem 签名.sig [--fingerprint 可信公钥指纹]
 
 原文件最大 256 MiB。所有输出都使用新文件名。
 交互输入密码时不显示字符。自动化场景可用 --password-stdin 从管道读取一行。
-验签请使用来自可信渠道的公钥。签名独立保存，不修改原文件。
+请通过可信渠道获取公钥或 64 位十六进制 SHA-256 公钥指纹。
+签名独立保存，不修改原文件。
 )";
+
+std::string normalize_fingerprint(const fs::path& arg) {
+    if (arg.native().size() != 64) {
+        return {};
+    }
+    std::string result;
+    for (auto ch : arg.native()) {
+        if (ch >= 'A' && ch <= 'F') {
+            result += static_cast<char>(ch - 'A' + 'a');
+        } else if ((ch >= '0' && ch <= '9') || (ch >= 'a' && ch <= 'f')) {
+            result += static_cast<char>(ch);
+        } else {
+            return {};
+        }
+    }
+    return result;
+}
 
 bool is_terminal() {
 #ifdef _WIN32
@@ -88,6 +109,10 @@ struct Password {
 };
 
 int run(std::vector<fs::path> args) {
+    if (args.size() == 1 && args[0] == "--version") {
+        std::cout << "CodeProtector " CODEPROTECTOR_VERSION "\n";
+        return 0;
+    }
     if (args.size() == 1 && (args[0] == "--help" || args[0] == "-h")) {
         std::cout << usage;
         return 0;
@@ -116,15 +141,28 @@ int run(std::vector<fs::path> args) {
         const auto input = cp::read_file(args[1]);
         cp::save_file(args[3], cp::sign(input, key, password.value));
         std::cout << "已生成独立签名，原文件未修改。\n";
-    } else if (args.size() == 4 && args[0] == "verify" && !from_pipe) {
+    } else if (args.size() == 2 && args[0] == "fingerprint" && !from_pipe) {
+        std::cout << cp::fingerprint(cp::read_file(args[1], pem_limit)) << '\n';
+    } else if ((args.size() == 4 || (args.size() == 6 && args[4] == "--fingerprint")) &&
+               args[0] == "verify" && !from_pipe) {
+        std::string expected;
+        if (args.size() == 6) {
+            expected = normalize_fingerprint(args[5]);
+            if (expected.empty()) {
+                std::cerr << "公钥指纹必须为 64 个十六进制字符。\n";
+                return 2;
+            }
+        }
         const auto input = cp::read_file(args[1]);
         const auto key = cp::read_file(args[2], pem_limit);
         if (fs::file_size(args[3]) != 64 ||
-            !cp::verify(input, key, cp::read_file(args[3], 64))) {
-            std::cerr << "验签失败，文件、签名和公钥不匹配。\n";
+            !cp::verify(input, key, cp::read_file(args[3], 64), expected)) {
+            std::cerr << (expected.empty() ? "验签失败，文件、签名和公钥不匹配。\n"
+                                           : "验签失败，公钥指纹或文件签名不匹配。\n");
             return 1;
         }
-        std::cout << "验签通过，文件内容与该公钥对应的签名一致。\n";
+        std::cout << (expected.empty() ? "验签通过，文件内容与该公钥对应的签名一致。\n"
+                                       : "验签通过，公钥指纹和文件签名均匹配。\n");
     } else {
         std::cerr << usage;
         return 2;

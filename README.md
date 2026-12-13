@@ -4,7 +4,7 @@
 
 ## Windows 快速上手
 
-在 [GitHub Actions](https://github.com/BaiLian3415/codeprotector/actions) 中打开对应提交的成功构建，在页面底部下载 `CodeProtector-windows-x64` 并解压。在解压目录打开 PowerShell，运行 `.\codeprotector.exe --help`。也可以按下方步骤自行编译。
+在 [GitHub Actions](https://github.com/BaiLian3415/codeprotector/actions) 中打开对应提交的成功构建，在页面底部下载 `CodeProtector-版本号-windows-x64` 并解压。在解压目录打开 PowerShell，运行 `.\codeprotector.exe --version` 查看版本，运行 `.\codeprotector.exe --help` 查看命令。也可以按下方步骤自行编译。
 
 ### 加密和还原源码
 
@@ -32,9 +32,26 @@
 把 `app.exe` 换成 `plugin.dll` 或 `main.cpp` 即可对其他文件使用同一流程。每个版本使用新的签名文件名。
 
 - 发布者分发文件和对应的 `.sig`，私钥及其密码只留在签名端。
-- 接收者从独立的可信渠道获取公钥，或核对公钥的 SHA-256 指纹。攻击者如果能一起替换公钥、文件和签名，就可以让替换后的组合通过验证。
+- 接收者从独立的可信渠道获取公钥或其 SHA-256 指纹。未指定指纹时，验签只检查文件和签名是否与所给公钥匹配。
 - 签名覆盖文件的全部字节。换行转换、重新编译、添加 Windows 证书签名都会改变文件内容，请在最终发布文件上签名。文件名、路径和权限不参与签名。
 - 验签通过表示文件与所用公钥和签名相符。工具不会运行待检文件，也不判断文件是否安全。此处使用独立签名，Windows 属性页不会因此添加 [Authenticode 发布者证书](https://learn.microsoft.com/windows-hardware/drivers/install/authenticode)。
+
+### 核对发布者的公钥指纹
+
+从 1.0.1 开始，发布者可以在自己的可信设备上生成公钥指纹，并通过独立的可信渠道告知接收者。
+
+```powershell
+.\codeprotector.exe fingerprint "$HOME\signing-public.pem"
+```
+
+接收者先取得并保存该指纹。每次下载新版文件、签名和公钥后，用已保存的指纹验签。
+
+```powershell
+$pin = Read-Host "粘贴已通过可信渠道确认的公钥指纹"
+.\codeprotector.exe verify app.exe signing-public.pem app.exe.sig --fingerprint "$pin"
+```
+
+指纹是对公钥的 DER SubjectPublicKeyInfo 计算的 SHA-256，显示为 64 个十六进制字符，输入时不区分大小写。它不受 PEM 换行差异影响。请勿直接用待验证的下载包内的公钥生成预期指纹，否则公钥、文件与签名一起被替换时仍可能通过验签。发布者更换密钥后需重新确认指纹。
 
 ## 构建和测试
 
@@ -79,8 +96,8 @@ python3 tests/test_cli.py ./build/codeprotector -v
 | 退出码 | 含义 |
 | --- | --- |
 | 0 | 操作成功，或签名验证通过 |
-| 1 | 签名长度错误，或文件、签名、公钥不匹配 |
-| 2 | 命令格式错误 |
+| 1 | 文件签名或指定的公钥指纹不匹配 |
+| 2 | 命令格式错误或指纹格式无效 |
 | 3 | 其他错误，如密码错误、密钥格式无效、文件过大或目标已存在 |
 
 自动发布时仅在 `verify` 返回 0 后继续，并确保被验证的文件在使用前不会被替换。
@@ -102,6 +119,12 @@ python3 tests/test_cli.py ./build/codeprotector -v
 ```sh
 openssl pkeyutl -verify -pubin -inkey signing-public.pem -rawin -in app.exe -sigfile app.exe.sig
 ```
+
+## 版本更新
+
+每次交付新版本运行一次 `python tools/bump_patch.py`，只递增补丁号，例如 `1.0.0 → 1.0.1 → 1.0.2`。同一版本的重新构建保持版本号不变。`src/version.hpp` 同时为 CMake、命令行和 Windows 构建包提供版本号。
+
+程序版本与密文格式版本独立。1.0.1 继续使用 v1 密文、原有密钥及独立签名格式。
 
 ## 许可证
 
