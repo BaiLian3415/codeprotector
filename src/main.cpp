@@ -165,6 +165,7 @@ int run(std::vector<fs::path> args) {
         const bool encrypting = args[0] == "encrypt";
         const auto limit = cp::max_file_size + (encrypting ? 0 : cp::envelope_size);
         cp::Bytes result;
+        const CleanseOnExit clear_result(encrypting ? nullptr : &result);
         {
             password.read(from_pipe, encrypting);
             auto input = cp::read_file(args[1], limit);
@@ -172,8 +173,8 @@ int run(std::vector<fs::path> args) {
             result = encrypting ? cp::encrypt(input, password.value)
                                 : cp::decrypt(input, password.value);
             password.clear();
+            cp::require_unchanged(args[1], input);
         }
-        const CleanseOnExit clear_result(encrypting ? nullptr : &result);
         cp::save_file(args[2], result, encrypting ? cp::OutputAccess::standard
                                                  : cp::OutputAccess::owner_only);
         std::cout << (encrypting ? "加密完成，原文件仍保留。\n" : "解密完成，完整性校验通过。\n");

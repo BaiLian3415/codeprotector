@@ -1,3 +1,3 @@
 #pragma once
 
-#define CODEPROTECTOR_VERSION "1.0.9"
+#define CODEPROTECTOR_VERSION "1.0.10"
