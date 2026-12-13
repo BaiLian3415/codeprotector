@@ -57,13 +57,15 @@ class CliTests(unittest.TestCase):
 
     def test_version_and_only_obfuscation(self):
         header = (REPO / "src/version.hpp").read_text(encoding="utf-8")
-        version = re.search(r'#define CODEPROTECTOR_VERSION "(\d+\.\d+\.\d+stable)"', header)
+        version = re.search(r'#define CODEPROTECTOR_VERSION "(\d+\.\d+\.\d+(?:\.[1-9]\d*|stable))"', header)
         self.assertIsNotNone(version)
         banner = "CodeProtector " + version.group(1)
         self.assertEqual(self.invoke("--version"), banner + "\n")
         help_text = self.invoke("--help")
         self.assertIn(banner, help_text)
+        self.assertEqual("预发布版" in help_text, not version.group(1).endswith("stable"))
         self.assertIn("obfuscate", help_text)
+        self.assertIn("--cfg-depth", help_text)
         self.assertEqual(self.invoke("-h"), help_text)
         self.invoke(status=2)
         for old in ("encrypt", "decrypt", "sign", "verify", "fingerprint", "keygen", "keyfilegen"):
@@ -71,11 +73,33 @@ class CliTests(unittest.TestCase):
             self.assertNotRegex(help_text, r"\b" + old + r"\b")
         self.assertFalse(self.output.exists())
 
+    def test_version_bump_stays_in_preview(self):
+        # Exercise an isolated copy so tests can never bump the repository.
+        script = self.root / "tools" / "bump_patch.py"
+        script.parent.mkdir()
+        script.write_bytes((REPO / "tools/bump_patch.py").read_bytes())
+        header = self.root / "src" / "version.hpp"
+        header.parent.mkdir()
+        for before, after in (("1.0.0stable", "1.0.1.1"), ("1.0.1.1", "1.0.1.2"),
+                              ("1.0.1.9", "1.0.1.10"), ("1.0.1.0", None)):
+            with self.subTest(before=before):
+                prefix = '#pragma once\n#define CODEPROTECTOR_VERSION "'
+                header.write_text(prefix + before + '"\n', encoding="utf-8")
+                proc = subprocess.run([sys.executable, script], capture_output=True,
+                                      cwd=self.root, timeout=10)
+                self.assertEqual(proc.returncode == 0, after is not None, proc.stderr)
+                self.assertEqual(header.read_text(encoding="utf-8"), prefix + (after or before) + '"\n')
+
     def test_invalid_options(self):
         for extra in (("--seed",), ("--seed", "-1"), ("--seed", "2x"),
                       ("--seed", str(2**64)), ("--seed", "1", "--seed", "2"),
                       ("--passes", ""), ("--passes", "cfg,"), ("--passes", "cfg,cfg"),
                       ("--passes", "missing"), ("--std", "cc"), ("--std", "c++17", "--std", "c++20"),
+                      ("--cfg-depth",), ("--cfg-depth", "-1"), ("--cfg-depth", "17"),
+                      ("--cfg-depth", "8x"), ("--cfg-depth", "4294967296"),
+                      ("--cfg-depth", "0", "--cfg-depth", "8"),
+                      ("--cfg-depth", "8", "--passes", "rename"),
+                      ("--passes", "comments", "--cfg-depth", "0"),
                       ("--password-stdin",), ("--key-file", "unused"), ("-I",), ("-D", "-abc"),
                       ("--other", "arg")):
             with self.subTest(extra=extra):
@@ -97,7 +121,9 @@ class CliTests(unittest.TestCase):
         self.assertNotIn("codeprotector", text.lower())
         self.compare(expected=b"0 1 1 2 3 5 8 13 21 34\n")
         # The copy distributed with the source must itself be a usable example.
-        self.output.write_bytes((REPO / "examples/fibonacci.obf.cpp").read_bytes())
+        sample = REPO / "examples/fibonacci.obf.cpp"
+        self.assertEqual(sample.read_text(encoding="utf-8"), text.replace("\r\n", "\n"))
+        self.output.write_bytes(sample.read_bytes())
         self.assertEqual(self.compile_and_run(self.output), (0, b"0 1 1 2 3 5 8 13 21 34\n", b""))
 
     def test_seed_and_selected_passes(self):
@@ -190,6 +216,121 @@ class CliTests(unittest.TestCase):
         self.assertNotIn("another", text)
         self.assertEqual(fragment.read_bytes(), body)
         self.compare(expected=b"header 3\nmain 3 5\n")
+
+    def test_cfg_depth_seed_and_growth(self):
+        code = "int main() { int x = 1; x += 7; x *= 3; return x - 24; }\n"
+        default = self.transform(code, "--passes", "cfg", "--seed", "42")
+        sizes = {}
+        for depth in (0, 1, 4, 8, 16):
+            with self.subTest(depth=depth):
+                out = self.root / f"depth{depth}.cpp"
+                stats = self.invoke("obfuscate", self.original, out, "--passes", "cfg",
+                                    "--cfg-depth", str(depth), "--seed", "42")
+                generated = out.read_text(encoding="utf-8")
+                sizes[depth] = len(generated)
+                self.assertEqual(generated == default, depth == 8)
+                self.assertEqual(generated.count("x += 7;"), 1)
+                self.assertEqual(generated.count("x *= 3;"), 1)
+                if depth:
+                    self.assertIn(f"路径组合数 {1 << depth}\n", stats)
+                else:
+                    self.assertEqual(generated.count("case "), 2)
+                self.assertEqual(self.compile_and_run(out), (0, b"", b""))
+        self.assertEqual(list(sizes.values()), sorted(set(sizes.values())))
+        self.assertLess(sizes[16], 3 * sizes[8])
+        other = self.root / "other.cpp"
+        self.invoke("obfuscate", self.original, other, "--passes", "cfg", "--seed", "43")
+        self.assertNotEqual(other.read_text(encoding="utf-8"), default)
+
+    def test_cfg_compiled_route_coverage(self):
+        # Instrument the actual generated case labels. Count whole routes,
+        # excluding the action following each route. No hashes or estimates.
+        source = "int main(){ unsigned n=0; while(n<32768u) ++n; return n!=32768u; }\n"
+        self.original.write_text(source, encoding="utf-8")
+        probe = r'''
+            #include <array>
+            #include <cstdio>
+            #include <set>
+            void observe(unsigned long node) {
+                using Path = std::array<unsigned long, DEPTH>;
+                static std::set<Path> paths;
+                static Path path{};
+                static unsigned slot = 0, count = 0;
+                if (count == (1u << DEPTH)) return;
+                if (slot < DEPTH) { path[slot++] = node; return; }
+                slot = 0;
+                paths.insert(path);
+                if (++count == (1u << DEPTH)) std::printf("%zu\n", paths.size());
+            }
+        '''
+        for depth, seed in ((1, 0), (8, 42), (16, 2**64 - 1)):
+            with self.subTest(depth=depth):
+                file = self.root / f"trace{depth}.cpp"
+                self.invoke("obfuscate", self.original, file, "--passes", "cfg",
+                            "--cfg-depth", depth, "--seed", seed)
+                generated = file.read_text(encoding="utf-8")
+                result, count = re.subn(r"(case (0x[0-9a-f]+u):(?: default:)? \{)",
+                                        r"\1 observe(\2);", generated)
+                self.assertEqual(count, 2 * depth + 2)
+                file.write_text(probe.replace("DEPTH", str(depth)) + result, encoding="utf-8")
+                expected = f"{1 << depth}\n".encode("ascii")
+                self.assertEqual(self.compile_and_run(file, "-O2"), (0, expected, b""))
+
+    def test_cfg_single_expression_functions(self):
+        text = self.transform(r'''
+            #include <cstdio>
+            void show(int value) { std::printf("%d\n", value); }
+            int main() {
+                int count = 42;
+                show(count);
+                return 0;
+            }
+        ''', "--passes", "cfg", "--seed", "3")
+        self.assertEqual(text.count("show(count);"), 1)
+        self.assertEqual(text.count("std::printf("), 1)
+        self.assertEqual(text.count("for ("), 2)
+        self.compare(expected=b"42\n")
+
+    def test_cfg_break_targets_range_for_and_switch(self):
+        text = self.transform(r'''
+            #include <cstdio>
+            int main() {
+                int values[] = {1, 2, 3, 4, 5, 6};
+                int sum = 0;
+                for (int n : values) {
+                    if (n == 5) break;
+                    switch (n) {
+                        case 3:
+                            if (sum == 3) break;
+                            return 1;
+                        default:
+                            sum += n;
+                    }
+                }
+                std::printf("%d\n", sum);
+            }
+        ''', "--passes", "cfg", "--cfg-depth", "16")
+        self.assertNotIn("if (n == 5) break;", text)
+        self.assertNotIn("if (sum == 3) break;", text)
+        self.compare(expected=b"7\n")
+
+    def test_cfg_large_sequence_and_exceptions(self):
+        actions = "".join(f"record({i}); " for i in range(70))
+        text = self.transform(r'''
+            #include <cstdio>
+            int n = 0;
+            void record(int expected) {
+                if (n != expected) throw -1;
+                if (n == 66) throw n;
+                ++n;
+            }
+            int main() {
+                try { ACTIONS }
+                catch (int stopped) { std::printf("%d %d\n", n, stopped); }
+            }
+        '''.replace("ACTIONS", actions), "--passes", "cfg", "--cfg-depth", "16")
+        self.assertEqual(text.count("record("), 71)
+        self.compare("-O2", expected=b"66 66\n")
 
     def test_cfg_scopes_nested_loops_and_lifetimes(self):
         text = self.transform(r'''

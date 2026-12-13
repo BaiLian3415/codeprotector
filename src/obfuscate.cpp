@@ -166,7 +166,7 @@ std::string hex(std::uint64_t value) {
 }
 
 Rewrite::Rewrite(Syntax& tree, std::uint64_t seed)
-    : syntax(tree), reserved_(tree.macro_names), random_(seed) {
+    : syntax(tree), projected_size_(tree.source.size()), reserved_(tree.macro_names), random_(seed) {
     for (const auto& t : tree.tokens) {
         if (t.kind == CXToken_Identifier) reserved_.emplace(t.text);
     }
@@ -208,6 +208,18 @@ void Rewrite::replace(Span span, std::string replacement) {
         (first != last && std::prev(last)->second.end > span.end)) {
         throw std::runtime_error(overlap);
     }
+    // Charge the rendered size only once, even when a parent subsumes child
+    // rewrites. Stop before a large input accumulates unbounded route tables.
+    std::size_t previous = span.end - span.begin;
+    for (auto it = first; it != last; ++it) {
+        previous -= it->second.end - it->first;
+        previous += it->second.text.size();
+    }
+    projected_size_ -= previous;
+    if (replacement.size() > output_limit - projected_size_) {
+        throw std::runtime_error("混淆结果超过 64 MiB，请降低 --cfg-depth 或减少变换");
+    }
+    projected_size_ += replacement.size();
     edits_.erase(first, last);
     edits_.emplace(span.begin, Change{span.end, std::move(replacement)});
 }
@@ -227,7 +239,7 @@ Result obfuscate(const std::filesystem::path& input, const std::filesystem::path
         detail::Rewrite edits(syntax, options.seed);
         if (options.rename) detail::rename_variables(edits);
         detail::rewrite_tokens(edits, options);
-        if (options.cfg) detail::transform_flow(edits);
+        if (options.cfg) detail::transform_flow(edits, options.cfg_depth);
         result = std::move(edits.result);
         result.source = edits.render({0, static_cast<unsigned>(source.size())});
     }

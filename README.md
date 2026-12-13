@@ -1,4 +1,6 @@
-# CodeProtector 1.0.0stable
+# CodeProtector 1.0.1.1 预发布版
+
+这是 `1.0.1stable` 之前的预发布版本。后续预发布更新只递增第四段版本号。稳定版尚未发布。
 
 CodeProtector 只做 C++ 源码混淆。输入一个 `.cpp` 文件，输出可用原项目工具链编译的 C++ 源码。生成的程序沿用原项目的头文件和库，不需要 CodeProtector、libclang、密码或解密步骤。
 
@@ -6,9 +8,9 @@ CodeProtector 只做 C++ 源码混淆。输入一个 `.cpp` 文件，输出可�
 
 ## 快速开始
 
-在 [GitHub Actions](https://github.com/BaiLian3415/codeprotector/actions/workflows/build.yml) 的成功构建中下载 `CodeProtector-1.0.0stable-windows-x64`，完整解压，保留 `libclang.dll` 和 `clang-resource` 目录。Windows 上处理带有标准库的源码需要安装 Visual Studio 的“使用 C++ 的桌面开发”工作负载和 Windows SDK。建议使用 x64 开发者 PowerShell。
+在 [GitHub Actions](https://github.com/BaiLian3415/codeprotector/actions/workflows/build.yml) 的成功构建中下载 `CodeProtector-1.0.1.1-windows-x64`，完整解压，保留 `libclang.dll` 和 `clang-resource` 目录。Windows 上处理带有标准库的源码需要安装 Visual Studio 的“使用 C++ 的桌面开发”工作负载和 Windows SDK。建议使用 x64 开发者 PowerShell。
 
-先运行包内已经编译好的示例，或用自己的文件生成新源码。
+包内 `examples` 目录包含原始源码、8 层的 `fibonacci.obf.cpp` 和 16 层的 `fibonacci.deep.cpp`。可先运行已经编译好的示例，或用自己的文件生成新源码。
 
 ```powershell
 .\examples\fibonacci.exe
@@ -28,20 +30,40 @@ g++ -std=c++17 -O2 examples/demo.cpp -o build/demo
 
 混淆器会解析输入和生成的源码，不会自动执行用户程序。输出路径必须是**尚不存在的新文件**，推荐与输入放在同一目录。再次运行示例时请换一个输出文件名。
 
+## 调整控制流深度
+
+默认采用 8 层路由。在需要更复杂的控制流时，可以用 `--cfg-depth 16` 生成最高深度的版本。
+
+```powershell
+.\codeprotector.exe obfuscate .\main.cpp .\main.deep.cpp --cfg-depth 16 --seed 42
+```
+
+每层有两个出口，上一层的出口会影响下一层的选择。层的次序、状态编号和出口连接由种子决定。两条路径在汇合后仍指向同一个原始操作，原程序的条件只求值一次。循环的计数器属于本次调用，不会在递归或不同线程之间共享。
+
+| `--cfg-depth` | 每个路由图的路径组合数 | 示例源码大小 |
+| ---: | ---: | ---: |
+| 0 | 1，沿用旧版分派 | 1,122 字节 |
+| 8，默认 | 256 | 9,435 字节 |
+| 16 | 65,536 | 17,378 字节 |
+
+上表使用 `examples/fibonacci.cpp`、种子 `42`、全部变换和 LF 换行。深度为 d 时，每个路由图增加 2d 个 `case`，有 2ᵈ 种路径组合，每次分派只经过 d 层。测试会在生成的循环中记录完整路径并去重，验证连续 65,536 次分派能覆盖 16 层的全部组合。短循环或单次分支通常只经过其中一部分。路径组合数不能直接衡量逆向难度。
+
+较大的深度会增加编译时间和运行开销，尤其是频繁执行的小循环。先用真实负载测试，再为热点文件选择较低深度。`--cfg-depth 0` 保留原有的控制流改写。若要完全跳过控制流改写，可用 `--passes rename,literals,comments`。
+
 ## 混淆选项
 
 ```text
-codeprotector obfuscate 输入.cpp 输出.cpp [--passes rename,cfg,literals,comments] [--seed N] [--std c++17|c++20|c++23] [-I 目录] [-D 名称[=值]]
+codeprotector obfuscate 输入.cpp 输出.cpp [--passes rename,cfg,literals,comments] [--cfg-depth 0..16] [--seed N] [--std c++17|c++20|c++23] [-I 目录] [-D 名称[=值]]
 ```
 
 | 变换 | 处理范围 |
 | --- | --- |
 | `rename` | 根据 Clang 声明和引用关系，为局部变量和形参生成不同的标识符。保留函数名、全局变量、成员和无法可靠绑定的名字。 |
-| `cfg` | 改写控制流图。为连续表达式及常规 `for`、`while`、`do … while` 生成状态分派和打乱顺序的 `case`，将适合的 `if/else` 改写成单次求值的分支。保留对象的声明作用域和循环跳转目标。 |
+| `cfg` | 为连续表达式及常规 `for`、`while`、`do … while` 生成状态分派，改写适合的 `if/else`。启用分层路由后也支持只有一个独立表达式的短函数，以及使用 `break` 的分支。保留对象的声明作用域和原有跳转目标。 |
 | `literals` | 将支持的十进制 `int` 字面量改写成等值常量表达式，保留零的空指针常量语义。使用固定宽度的转义表示普通 ASCII 字符串，跳过原始字符串、用户定义后缀及复杂转义。 |
 | `comments` | 移除普通注释并保留分隔空白和换行。保留带有 SPDX、Copyright、`@license`、`//!` 或 `/*!` 等标记的注释。 |
 
-省略 `--passes` 时启用全部四项。指定时只执行列出的变换。默认随机选择种子并打印各项改写数量。固定 `--seed` 可以在相同输入、工具链和预处理配置下复现输出，范围为 0 到 18446744073709551615。
+省略 `--passes` 时启用全部四项。指定时只执行列出的变换，只有启用 `cfg` 才能设置 `--cfg-depth`。默认随机选择种子并打印各项改写数量。固定 `--seed` 可以在相同输入、版本、工具链、深度和预处理配置下复现输出，范围为 0 到 18446744073709551615。
 
 例如，只改写变量和控制流，按 C++20 解析，并指定项目头文件和宏。
 

@@ -30,10 +30,11 @@ private:
         std::string text;
     };
     std::map<unsigned, Change> edits_;
+    std::size_t projected_size_;
     std::unordered_set<std::string> reserved_;
     std::mt19937_64 random_;
 };
 
-void transform_flow(Rewrite& edits);
+void transform_flow(Rewrite& edits, unsigned depth);
 
 }  // namespace cp::detail

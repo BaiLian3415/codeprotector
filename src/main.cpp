@@ -16,13 +16,18 @@
 namespace {
 namespace fs = std::filesystem;
 
-constexpr auto usage = "CodeProtector " CODEPROTECTOR_VERSION R"(  |  C++ 源码混淆
+void print_usage(std::ostream& out) {
+    constexpr std::string_view version = CODEPROTECTOR_VERSION;
+    out << "CodeProtector " << version;
+    if (version.find("stable") == version.npos) out << " （预发布版）";
+    out << R"(  |  C++ 源码混淆
 
   codeprotector obfuscate 输入.cpp 输出.cpp [选项]
   codeprotector --version
 
 默认启用全部变换。输出为可直接编译的 C++ 源码，不覆盖已有文件。
   --passes rename,cfg,literals,comments   只启用指定变换，用逗号分隔
+  --cfg-depth N                          CFG 路由层数 0 到 16，默认 8，0 为原分派方式
   --seed N                               固定无符号 64 位种子以复现结果
   --std c++17|c++20|c++23                指定 C++ 标准，默认 c++17
   -I 目录                                添加头文件搜索目录，可重复
@@ -30,8 +35,9 @@ constexpr auto usage = "CodeProtector " CODEPROTECTOR_VERSION R"(  |  C++ 源码
 
 示例
   codeprotector obfuscate main.cpp main.obf.cpp --seed 42
-  codeprotector obfuscate main.cpp main.obf.cpp --passes rename,cfg
+  codeprotector obfuscate main.cpp main.obf.cpp --passes rename,cfg --cfg-depth 16
 )";
+}
 
 void select_passes(cp::Options& options, std::string_view list) {
     options.rename = options.cfg = options.literals = options.comments = false;
@@ -50,7 +56,7 @@ void select_passes(cp::Options& options, std::string_view list) {
 
 cp::Options parse_options(const std::vector<fs::path>& args) {
     cp::Options options;
-    bool passes_set = false, std_set = false;
+    bool passes_set = false, std_set = false, depth_set = false;
     std::optional<std::uint64_t> seed;
     for (std::size_t i = 4; i < args.size(); i += 2) {
         if (i + 1 >= args.size() || args[i + 1].empty()) {
@@ -66,6 +72,13 @@ cp::Options parse_options(const std::vector<fs::path>& args) {
                 throw std::invalid_argument("种子必须是无符号 64 位十进制整数");
             }
             seed = n;
+        } else if (option == "--cfg-depth" && !depth_set) {
+            const auto* end = value.data() + value.size();
+            const auto parsed = std::from_chars(value.data(), end, options.cfg_depth);
+            if (parsed.ec != std::errc{} || parsed.ptr != end || options.cfg_depth > cp::max_cfg_depth) {
+                throw std::invalid_argument("CFG 路由层数必须是 0 到 16 之间的十进制整数");
+            }
+            depth_set = true;
         } else if (option == "--passes" && !passes_set) {
             select_passes(options, value);
             passes_set = true;
@@ -84,6 +97,9 @@ cp::Options parse_options(const std::vector<fs::path>& args) {
             throw std::invalid_argument("选项无效或重复");
         }
     }
+    if (depth_set && !options.cfg) {
+        throw std::invalid_argument("--cfg-depth 需要在 --passes 中启用 cfg");
+    }
     if (seed) {
         options.seed = *seed;
     } else {
@@ -99,13 +115,13 @@ int run(const std::vector<fs::path>& args) {
         return 0;
     }
     if (args.size() == 2 && (args[1] == "--help" || args[1] == "-h")) {
-        std::cout << usage;
+        print_usage(std::cout);
         return 0;
     }
     if (args.size() < 4 || args[1] != "obfuscate" ||
         args[2].empty() || args[3].empty() ||
         args[2].native().front() == '-' || args[3].native().front() == '-') {
-        std::cerr << usage;
+        print_usage(std::cerr);
         return 2;
     }
     const auto options = parse_options(args);
@@ -121,6 +137,10 @@ int run(const std::vector<fs::path>& args) {
     std::cout << "混淆完成，已通过 Clang 语法检查。种子 " << options.seed
               << "\n重命名 " << result.symbols << "，CFG 区域 " << result.regions
               << "，字面量 " << result.literals << "，移除注释 " << result.comments << "\n";
+    if (result.regions && options.cfg_depth) {
+        std::cout << "CFG 路由深度 " << options.cfg_depth << "，每个路由图的路径组合数 "
+                  << (1ull << options.cfg_depth) << "\n";
+    }
     return 0;
 }
 }  // namespace
@@ -138,7 +158,8 @@ int main(int argc, char** argv) {
     try {
         return run(std::vector<fs::path>(argv, argv + argc));
     } catch (const std::invalid_argument& error) {
-        std::cerr << error.what() << '\n' << usage;
+        std::cerr << error.what() << '\n';
+        print_usage(std::cerr);
         return 2;
     } catch (const std::exception& error) {
         std::cerr << "错误：" << error.what() << '\n';

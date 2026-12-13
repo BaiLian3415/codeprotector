@@ -2,11 +2,11 @@ cmake_minimum_required(VERSION 3.20)
 set(version_header "${CMAKE_CURRENT_SOURCE_DIR}/src/version.hpp")
 set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${version_header}")
 file(STRINGS "${version_header}" version_line REGEX "^#define CODEPROTECTOR_VERSION ")
-if(NOT version_line MATCHES "^#define CODEPROTECTOR_VERSION \"([0-9]+[.][0-9]+[.][0-9]+)(stable)?\"$")
+if(NOT version_line MATCHES "^#define CODEPROTECTOR_VERSION \"([0-9]+[.][0-9]+[.][0-9]+)(stable|[.][1-9][0-9]*)\"$")
     message(FATAL_ERROR "Invalid version in src/version.hpp")
 endif()
-set(cp_version "${CMAKE_MATCH_1}")
 set(cp_display_version "${CMAKE_MATCH_1}${CMAKE_MATCH_2}")
+string(REGEX REPLACE "stable$" "" cp_version "${cp_display_version}")
 project(CodeProtector VERSION "${cp_version}" LANGUAGES CXX)
 message(STATUS "CodeProtector ${cp_display_version}")
 
@@ -31,6 +31,7 @@ add_executable(codeprotector
     src/parse.cpp
     src/obfuscate.cpp
     src/flow.cpp
+    src/dispatch.cpp
 )
 target_compile_features(codeprotector PRIVATE cxx_std_17)
 set_target_properties(codeprotector PROPERTIES CXX_EXTENSIONS OFF)

@@ -180,7 +180,7 @@ void Syntax::freeze(Span span) {
     }
 }
 
-void Syntax::inspect(CXCursor c) {
+void Syntax::inspect(CXCursor c, CXCursor parent) {
     switch (c.kind) {
     case CXCursor_MacroDefinition:
     case CXCursor_MacroExpansion:
@@ -202,7 +202,8 @@ void Syntax::inspect(CXCursor c) {
     case CXCursor_WhileStmt:
     case CXCursor_ForStmt:
     case CXCursor_DoStmt:
-        statements.push_back(c);
+        statements.push_back({c, c.kind == CXCursor_CompoundStmt &&
+                                (clang_isDeclaration(parent.kind) || parent.kind == CXCursor_LambdaExpr)});
         break;
     default:
         break;
@@ -248,13 +249,13 @@ Syntax::Syntax(const Translation& unit, const fs::path& path, const std::string&
     visit(clang_getTranslationUnitCursor(tu), [&](CXCursor c, CXCursor parent) {
         if (c.kind == CXCursor_MacroDefinition) macro_names.insert(spelling(c));
         if (location(c) != missing) {
-            inspect(c);
+            inspect(c, parent);
         } else if (parent.kind == CXCursor_TranslationUnit) {
             // Skip unrelated top-level header declarations. Within a main-file
             // function, walk non-editable children to find uses inside #include.
             return CXChildVisit_Continue;
         } else if (c.kind == CXCursor_DeclRefExpr || c.kind == CXCursor_VariableRef) {
-            inspect(c);
+            inspect(c, parent);
         }
         return CXChildVisit_Recurse;
     });

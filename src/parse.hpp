@@ -26,6 +26,11 @@ struct Token {
     bool frozen = false;
 };
 
+struct FlowSite {
+    CXCursor cursor;
+    bool function_body;
+};
+
 class Translation {
 public:
     Translation(const std::filesystem::path& path, const std::string& source,
@@ -52,7 +57,7 @@ public:
 
     const std::string& source;
     std::vector<Token> tokens;
-    std::vector<CXCursor> statements;
+    std::vector<FlowSite> statements;
     std::unordered_set<unsigned> external_references;
     std::unordered_set<std::string> macro_names;
 
@@ -60,7 +65,7 @@ private:
     CXFile file_;
     unsigned offset(CXSourceLocation loc) const;
     void freeze(Span span);
-    void inspect(CXCursor cursor);
+    void inspect(CXCursor cursor, CXCursor parent);
 };
 
 }  // namespace cp::detail

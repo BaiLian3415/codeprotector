@@ -1,4 +1,4 @@
-#include "rewrite.hpp"
+#include "dispatch.hpp"
 
 #include <algorithm>
 #include <utility>
@@ -6,51 +6,15 @@
 namespace cp::detail {
 namespace {
 
-// The dispatcher only transfers control. Original variables and objects keep
-// their lexical scopes. No declaration is hoisted across a lifetime boundary.
-class Dispatcher {
-public:
-    Dispatcher(Rewrite& edits, std::size_t count) : state_(edits.name()) {
-        while (labels_.size() < count) {
-            auto label = "0x" + hex(1 + edits.random() % 0xffffffu) + "u";
-            if (std::find(labels_.begin(), labels_.end(), label) == labels_.end()) {
-                labels_.push_back(std::move(label));
-            }
-        }
-    }
-
-    const std::string& label(std::size_t i) const { return labels_[i]; }
-
-    void edge(std::size_t from, const std::string& action, const std::string& next,
-              bool run_body = false) {
-        cases_.push_back("case " + label(from) + ": { " + action + " " + state_ +
-                         " = " + next + "; " + (run_body ? "break;" : "continue;") + " } ");
-    }
-
-    std::string emit(Rewrite& edits, std::size_t entry, const std::string& body) {
-        // Permute the physical cases without changing any outgoing edge.
-        for (std::size_t i = cases_.size(); i > 1; --i) {
-            std::swap(cases_[i - 1], cases_[edits.random() % i]);
-        }
-        std::string result = "for (unsigned " + state_ + " = " + label(entry) + "; " +
-                             state_ + " != 0u;) { switch (" + state_ + ") { ";
-        for (const auto& block : cases_) result += block;
-        return result + "} " + body + " }";
-    }
-
-private:
-    std::string state_;
-    std::vector<std::string> labels_;
-    std::vector<std::string> cases_;
-};
-
 class Flow {
 public:
-    explicit Flow(Rewrite& edits) : edits_(edits), syntax_(edits.syntax), tokens_(syntax_.tokens) {}
+    Flow(Rewrite& edits, unsigned depth)
+        : edits_(edits), depth_(depth), syntax_(edits.syntax), tokens_(syntax_.tokens) {}
 
-    void process(CXCursor c) {
+    void process(FlowSite site) {
+        const auto c = site.cursor;
         if (c.kind == CXCursor_CompoundStmt) {
-            sequence(c);
+            sequence(c, site.function_body);
         } else if (c.kind == CXCursor_IfStmt) {
             branch(c);
         } else {
@@ -60,6 +24,7 @@ public:
 
 private:
     Rewrite& edits_;
+    unsigned depth_;
     const Syntax& syntax_;
     const std::vector<Token>& tokens_;
 
@@ -102,12 +67,13 @@ private:
         return {span.begin, tokens_[semi].span.end};
     }
 
-    bool safe(Span range, bool intercepts_break = false) const {
+    bool safe(Span range, bool intercepts_break = false, bool* has_break = nullptr) const {
         if (!range) return false;
         for (auto i = syntax_.lower_bound(range.begin); i < tokens_.size(); ++i) {
             const auto& token = tokens_[i];
             if (token.span.begin >= range.end) break;
             const auto s = token.text;
+            if (has_break && s == "break") *has_break = true;
             // A jump from outside the region must not cross a new initializer.
             if (token.frozen || token.cursor.kind == CXCursor_LabelStmt || s == "goto" ||
                 s == "case" || s == "default" || s == "asm" || s == "__asm" || s == "__asm__" ||
@@ -130,21 +96,29 @@ private:
         ++edits_.result.regions;
     }
 
-    void sequence(CXCursor block) {
+    void sequence(CXCursor block, bool function_body) {
+        const auto parts = children(block);
+        // Give a small straight-line function (e.g. one output call and a
+        // return) a route, without wrapping every single nested loop body.
+        const bool single = depth_ && function_body &&
+            std::count_if(parts.begin(), parts.end(), [](CXCursor c) {
+                return c.kind != CXCursor_DeclStmt && c.kind != CXCursor_ReturnStmt;
+            }) == 1;
         // Only adjacent full expressions. A declaration, label, branch, macro,
         // or externally targeted jump ends the region.
         std::vector<Span> run;
         const auto flush = [&]() {
-            if (run.size() >= 2) {
-                Dispatcher graph(edits_, run.size());
+            if (run.size() >= 2 || (single && run.size() == 1)) {
+                Dispatcher graph(edits_, run.size(), depth_);
                 for (std::size_t i = 0; i < run.size(); ++i) {
-                    graph.edge(i, edits_.render(run[i]), i + 1 == run.size() ? "0u" : graph.label(i + 1));
+                    const auto target = i + 1 == run.size() ? graph.finish() : graph.destination(i + 1);
+                    graph.edge(i, edits_.render(run[i]), target);
                 }
-                commit({run.front().begin, run.back().end}, graph.emit(edits_, 0, ""));
+                commit({run.front().begin, run.back().end}, graph.emit(0, ""));
             }
             run.clear();
         };
-        for (const auto c : children(block)) {
+        for (const auto c : parts) {
             const auto span = clang_isExpression(c.kind) && c.kind != CXCursor_CXXThrowExpr
                                 ? statement(c) : Span{};
             if (!safe(span, true)) {
@@ -166,7 +140,8 @@ private:
     // a contextual bool. Never use operator! or invert a comparison.
     void branch(CXCursor c) {
         const auto range = statement(c);
-        if (!safe(range, true)) return;
+        bool has_break = false;
+        if (!safe(range, !depth_, &has_break)) return;
         const auto parts = children(c);
         if ((parts.size() != 2 && parts.size() != 3) || !clang_isExpression(parts.front().kind)) return;
         const auto first = next(range.begin);
@@ -181,11 +156,9 @@ private:
         const auto otherwise = parts.size() == 3 ? statement(parts[2]) : Span{};
         if (parts.size() == 3 && !otherwise) return;
         const auto condition = edits_.render({tokens_[open].span.end, tokens_[close].span.begin});
-        const auto label = "0x" + hex(1 + edits_.random() % 0xffffffu) + "u";
-        auto code = "switch ((" + condition + ") ? " + label + " : 0u) { case " + label +
-                    ": { " + edits_.render(then_part) + " } break; default: { ";
-        if (otherwise) code += edits_.render(otherwise);
-        commit(range, code + " } break; }");
+        const auto yes = edits_.render(then_part);
+        const auto no = otherwise ? edits_.render(otherwise) : std::string{};
+        commit(range, Dispatcher::branch(edits_, depth_, condition, yes, no, has_break));
     }
 
     void loop(CXCursor c) {
@@ -227,21 +200,21 @@ private:
         }
         if (!test) return;
         const auto condition = edits_.render(test);
-        Dispatcher graph(edits_, advance.empty() ? 2 : 3);
-        graph.edge(0, "", "(" + condition + ") ? " + graph.label(1) + " : 0u");
-        graph.edge(1, "", graph.label(advance.empty() ? 0 : 2), true);
-        if (!advance.empty()) graph.edge(2, advance, graph.label(0));
+        Dispatcher graph(edits_, advance.empty() ? 2 : 3, depth_);
+        graph.edge(0, "", "(" + condition + ") ? " + graph.destination(1) + " : " + graph.finish());
+        graph.edge(1, "", graph.destination(advance.empty() ? 0 : 2), true);
+        if (!advance.empty()) graph.edge(2, advance, graph.destination(0));
         // The body lives OUTSIDE the switch: break exits the loop and continue
         // follows the preselected increment/test edge, just as in the original.
-        auto machine = graph.emit(edits_, is_do ? 1 : 0, edits_.render(body));
+        auto machine = graph.emit(is_do ? 1 : 0, edits_.render(body));
         commit(span, "{ " + init + " " + machine + " }");
     }
 };
 
 }  // namespace
 
-void transform_flow(Rewrite& edits) {
-    Flow pass(edits);
+void transform_flow(Rewrite& edits, unsigned depth) {
+    Flow pass(edits, depth);
     // Preorder traversal recorded parents before their children.
     const auto& nodes = edits.syntax.statements;
     for (auto it = nodes.rbegin(); it != nodes.rend(); ++it) pass.process(*it);
