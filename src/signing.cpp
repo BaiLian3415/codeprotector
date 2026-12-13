@@ -175,6 +175,19 @@ const unsigned char* message(const Bytes& data) {
     return data.empty() ? &empty : data.data();
 }
 
+bool verify_signature(EVP_PKEY* key, const Bytes& data, const Bytes& signature) {
+    auto ctx = checked(EVP_MD_CTX_new(), EVP_MD_CTX_free, "无法分配验签上下文");
+    if (EVP_DigestVerifyInit(ctx.get(), nullptr, nullptr, nullptr, key) != 1) {
+        throw std::runtime_error("无法初始化验签");
+    }
+    const int result = EVP_DigestVerify(ctx.get(), signature.data(), signature.size(),
+                                        message(data), data.size());
+    if (result < 0) {
+        throw std::runtime_error("无法执行验签");
+    }
+    return result == 1;
+}
+
 }  // namespace
 
 KeyPair generate_keys(const std::string& password) {
@@ -222,6 +235,10 @@ Bytes sign(const Bytes& data, const Bytes& private_pem, const std::string& passw
         size != signature_size) {
         throw std::runtime_error("文件签名失败");
     }
+    // Verify with the public component of the signing key before returning the signature.
+    if (!verify_signature(key.get(), data, signature)) {
+        throw std::runtime_error("签名自检失败，未保存签名");
+    }
     return signature;
 }
 
@@ -238,16 +255,7 @@ bool verify(const Bytes& data, const Bytes& public_pem, const Bytes& signature,
     if (!expected_fingerprint.empty() && spki_fingerprint(key.get()) != expected_fingerprint) {
         return false;
     }
-    auto ctx = checked(EVP_MD_CTX_new(), EVP_MD_CTX_free, "无法分配验签上下文");
-    if (EVP_DigestVerifyInit(ctx.get(), nullptr, nullptr, nullptr, key.get()) != 1) {
-        throw std::runtime_error("无法初始化验签");
-    }
-    const int result = EVP_DigestVerify(ctx.get(), signature.data(), signature.size(),
-                                        message(data), data.size());
-    if (result < 0) {
-        throw std::runtime_error("无法执行验签");
-    }
-    return result == 1;
+    return verify_signature(key.get(), data, signature);
 }
 
 }  // namespace cp
