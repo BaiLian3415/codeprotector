@@ -109,7 +109,9 @@ void rename_locals(Rewrite& edits, const Options& options) {
 }
 
 std::string integer(Rewrite& edits, const Token& token) {
-    switch (clang_getCursorType(token.cursor).kind) {
+    // Clang 22 represents size_t and its signed counterpart with
+    // PredefinedSugarType. libclang exposes the integer kind after desugaring.
+    switch (clang_getCanonicalType(clang_getCursorType(token.cursor)).kind) {
     case CXType_Int:
     case CXType_UInt:
     case CXType_Long:

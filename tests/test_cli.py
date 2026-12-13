@@ -815,10 +815,13 @@ class CliTests(unittest.TestCase):
             #include <type_traits>
             static_assert(std::is_same_v<decltype(987uz), decltype(sizeof(int))>);
             static_assert(std::is_signed_v<decltype(654Z)>);
-            int main() { return 42zu - 0b101010UZ; }
+            static_assert(std::is_same_v<decltype(0Zu), decltype(sizeof(int))>);
+            int main() { int* empty = 0uz; return empty != nullptr || 42zu != 0b101010UZ; }
         ''', "--std", "c++23", "--passes", "literals", "--seed", "8")
-        self.assertNotIn("987uz", text)
-        self.assertNotIn("654Z", text)
+        for token in ("987uz", "654Z", "42zu", "0b101010UZ"):
+            self.assertNotIn(token, text)
+        self.assertIn("0x0uz", text)
+        self.assertIn("0x0Zu", text)
         self.compare("-std=c++23")
 
     def test_compact_preserves_token_boundaries_and_preprocessing(self):
