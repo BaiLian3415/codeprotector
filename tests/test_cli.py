@@ -177,11 +177,11 @@ class CommandTests(unittest.TestCase):
         shared.mkdir()
         powershell(r"""
             $everyone = [System.Security.Principal.SecurityIdentifier]::new('S-1-1-0')
-            $acl = Get-Acl -LiteralPath 'shared'
+            $acl = [System.IO.Directory]::GetAccessControl('shared')
             $rule = [System.Security.AccessControl.FileSystemAccessRule]::new(
                 $everyone, 'Read', 'ObjectInherit', 'InheritOnly', 'Allow')
             $acl.AddAccessRule($rule)
-            Set-Acl -LiteralPath 'shared' -AclObject $acl
+            [System.IO.Directory]::SetAccessControl('shared', $acl)
         """)
 
         self.invoke("encrypt", self.source, "box", password=PASSWORD)
@@ -194,7 +194,7 @@ class CommandTests(unittest.TestCase):
             $sidType = [System.Security.Principal.SecurityIdentifier]
             $currentSid = [System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value
             foreach ($path in @('shared\restored', 'shared\private.pem')) {
-                $acl = Get-Acl -LiteralPath $path
+                $acl = [System.IO.File]::GetAccessControl($path)
                 if (!$acl.AreAccessRulesProtected -or $acl.GetOwner($sidType).Value -ne $currentSid) {
                     throw "$path has the wrong owner or allows ACL inheritance"
                 }
@@ -206,7 +206,7 @@ class CommandTests(unittest.TestCase):
                     throw "$path is missing the exclusive user access rule"
                 }
             }
-            $public = Get-Acl -LiteralPath 'shared\public.pem'
+            $public = [System.IO.File]::GetAccessControl('shared\public.pem')
             $everyoneReads = $public.GetAccessRules($false, $true, $sidType) | Where-Object {
                 $_.IdentityReference.Value -eq 'S-1-1-0' -and $_.AccessControlType -eq 'Allow' -and
                 ($_.FileSystemRights -band [System.Security.AccessControl.FileSystemRights]::ReadData)
