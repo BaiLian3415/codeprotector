@@ -43,10 +43,10 @@ void visit(CXCursor parent, Visitor visitor) {
         Visitor& fn;
         std::exception_ptr error;
     } data{visitor, {}};
-    clang_visitChildren(parent, [](CXCursor cursor, CXCursor, CXClientData opaque) {
+    clang_visitChildren(parent, [](CXCursor cursor, CXCursor owner, CXClientData opaque) {
         auto& context = *static_cast<Context*>(opaque);
         try {
-            return context.fn(cursor);
+            return context.fn(cursor, owner);
         } catch (...) {
             context.error = std::current_exception();
             return CXChildVisit_Break;
@@ -141,7 +141,7 @@ std::string spelling(CXCursor cursor) {
 
 std::vector<CXCursor> children(CXCursor parent) {
     std::vector<CXCursor> result;
-    visit(parent, [&](CXCursor c) {
+    visit(parent, [&](CXCursor c, CXCursor) {
         result.push_back(c);
         return CXChildVisit_Continue;
     });
@@ -190,9 +190,11 @@ void Syntax::inspect(CXCursor c) {
         break;
     case CXCursor_DeclRefExpr:
     case CXCursor_VariableRef:
-        // A header macro can refer to a local without spelling it at the call site.
+        // A macro or an included fragment can read a local without spelling it
+        // anywhere in the main file after the declaration.
         if (!clang_Location_isFromMainFile(clang_getCursorLocation(c))) {
-            macro_references.insert(location(clang_getCursorReferenced(c)));
+            const auto target = location(clang_getCursorReferenced(c));
+            if (target != missing) external_references.insert(target);
         }
         break;
     case CXCursor_CompoundStmt:
@@ -243,10 +245,17 @@ Syntax::Syntax(const Translation& unit, const fs::path& path, const std::string&
             freeze({t.span.begin, directive_end(source, t.span.begin)});
         }
     }
-    visit(clang_getTranslationUnitCursor(tu), [&](CXCursor c) {
+    visit(clang_getTranslationUnitCursor(tu), [&](CXCursor c, CXCursor parent) {
         if (c.kind == CXCursor_MacroDefinition) macro_names.insert(spelling(c));
-        if (location(c) == missing) return CXChildVisit_Continue;
-        inspect(c);
+        if (location(c) != missing) {
+            inspect(c);
+        } else if (parent.kind == CXCursor_TranslationUnit) {
+            // Skip unrelated top-level header declarations. Within a main-file
+            // function, walk non-editable children to find uses inside #include.
+            return CXChildVisit_Continue;
+        } else if (c.kind == CXCursor_DeclRefExpr || c.kind == CXCursor_VariableRef) {
+            inspect(c);
+        }
         return CXChildVisit_Recurse;
     });
 }

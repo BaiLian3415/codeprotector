@@ -34,8 +34,24 @@ jobs:
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
-          $clang = Join-Path $env:ProgramFiles 'LLVM\bin\clang.exe'
-          cmake -S . -B build -A x64 "-DCLANG_EXECUTABLE=$clang"
+          # The VS 2026 STL requires Clang >= 22. Keep the compiler, C API,
+          # resource headers and packaged DLL on the same verified release.
+          $ErrorActionPreference = 'Stop'
+          $llvm = Join-Path $env:RUNNER_TEMP 'llvm-22'
+          $archive = Join-Path $env:RUNNER_TEMP 'LLVM-22.1.8-win64.exe'
+          $url = 'https://github.com/llvm/llvm-project/releases/download/llvmorg-22.1.8/LLVM-22.1.8-win64.exe'
+          $expected = '16e5709785fef73c854646241c4a92c5cd574318d1b33c63330dd7721903e55c'
+          curl.exe --fail --location --retry 3 --silent --show-error --output $archive $url
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if ((Get-FileHash $archive -Algorithm SHA256).Hash -ne $expected) { throw 'LLVM checksum mismatch' }
+          7z x -y -bso0 "-o$llvm" $archive
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $clang = Join-Path $llvm 'bin\clang.exe'
+          $cxx = Join-Path $llvm 'bin\clang++.exe'
+          if (!(Test-Path $cxx)) { Copy-Item $clang $cxx }
+          "CP_CLANGXX=$cxx" >> $env:GITHUB_ENV
+          & $cxx --version
+          cmake -S . -B build -A x64 "-DCLANG_EXECUTABLE=$clang" "-DCP_TEST_CXX=$cxx"
 
       - name: Build
         run: cmake --build build --config Release --parallel
@@ -63,7 +79,7 @@ jobs:
           "version=$version" >> $env:GITHUB_OUTPUT
           & .\dist\codeprotector.exe obfuscate dist/examples/fibonacci.cpp dist/examples/fibonacci.obf.cpp --seed 42
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          & "$env:ProgramFiles\LLVM\bin\clang++.exe" -std=c++17 dist/examples/fibonacci.obf.cpp -o dist/examples/fibonacci.exe
+          & $env:CP_CLANGXX -std=c++17 dist/examples/fibonacci.obf.cpp -o dist/examples/fibonacci.exe
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $result = & .\dist\examples\fibonacci.exe
           if ($LASTEXITCODE -ne 0 -or $result -ne '0 1 1 2 3 5 8 13 21 34') { throw 'Incorrect output' }

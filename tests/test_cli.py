@@ -173,6 +173,24 @@ class CliTests(unittest.TestCase):
         self.compare("-I", inc, "-DACTIVE=1", expected=b"item 46\n")
         self.compare("-I", inc, "-DACTIVE=0", expected=b"item 24\n")
 
+    def test_local_used_by_included_fragment(self):
+        fragment = self.root / "render.inc"
+        body = b'std::printf("header %d\\n", value);\n'
+        fragment.write_bytes(body)
+        text = self.transform(r'''
+            #include <cstdio>
+            int value = 10;
+            int main() {
+                int value = 3, another = 5;
+            #include "render.inc"
+                std::printf("main %d %d\n", value, another);
+            }
+        ''', "--passes", "rename")
+        self.assertIn("int value = 3", text)
+        self.assertNotIn("another", text)
+        self.assertEqual(fragment.read_bytes(), body)
+        self.compare(expected=b"header 3\nmain 3 5\n")
+
     def test_cfg_scopes_nested_loops_and_lifetimes(self):
         text = self.transform(r'''
             #include <cstdio>

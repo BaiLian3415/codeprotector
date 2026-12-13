@@ -31,7 +31,7 @@ bool local(CXCursor cursor) {
 void rename_variables(Rewrite& edits) {
     const auto& tree = edits.syntax;
     // Declaration locations distinguish same-spelled locals in nested scopes.
-    // If a macro can observe a spelling, protect the entire symbol, not one use.
+    // Preserve a symbol if any use is outside the editable main file.
     struct Symbol {
         std::string name;
         std::vector<Span> occurrences;
@@ -45,7 +45,8 @@ void rename_variables(Rewrite& edits) {
         if (token.frozen || clang_isInvalid(c.kind)) {
             keep.emplace(token.text);
         } else if (local(c) && tree.location(c) == token.span.begin &&
-                   spelling(c) == token.text && !tree.macro_references.count(token.span.begin)) {
+                   spelling(c) == token.text && !tree.external_references.count(token.span.begin) &&
+                   tree.extent(clang_getCursorSemanticParent(c))) {
             symbols.emplace(token.span.begin, Symbol{std::string(token.text), {token.span}});
             candidates.emplace(token.text);
         }

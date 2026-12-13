@@ -75,7 +75,7 @@ ctest --test-dir build -C Release --output-on-failure
 
 ### Windows x64
 
-准备 Visual Studio 2022 或更新版，并安装包含 `clang-c/Index.h`、`libclang.lib`、`libclang.dll` 和 `clang++.exe` 的 LLVM x64 工具链。在开发者 PowerShell 中执行以下命令。
+准备 Visual Studio 2022 或更新版，并安装包含 `clang-c/Index.h`、`libclang.lib`、`libclang.dll` 和 `clang++.exe` 的 LLVM x64 工具链。Visual Studio 2026 的新版标准库需要 Clang 22 或更高版本。Windows 自动构建使用 [LLVM 22.1.8](https://github.com/llvm/llvm-project/releases/tag/llvmorg-22.1.8)，下载后先核对 SHA-256。在开发者 PowerShell 中执行以下命令。
 
 ```powershell
 cmake -S . -B build -A x64 "-DCLANG_EXECUTABLE=$env:ProgramFiles\LLVM\bin\clang.exe"

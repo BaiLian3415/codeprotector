@@ -53,7 +53,7 @@ public:
     const std::string& source;
     std::vector<Token> tokens;
     std::vector<CXCursor> statements;
-    std::unordered_set<unsigned> macro_references;
+    std::unordered_set<unsigned> external_references;
     std::unordered_set<std::string> macro_names;
 
 private:
