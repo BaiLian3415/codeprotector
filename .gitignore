@@ -42,6 +42,7 @@
 [Bb]uild/
 [Bb]uild-*/
 cmake-build-*/
+dist/
 
 # CMake generated files
 CMakeFiles/
@@ -67,7 +68,7 @@ vcpkg_installed/
 Testing/
 .cache/
 
-# CodeProtector local outputs and signing keys
+# Local outputs and private files from earlier versions
 *.pem
 *.key
 *.p8

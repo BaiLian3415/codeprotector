@@ -7,7 +7,7 @@ import re
 def main():
     path = Path(__file__).resolve().parents[1] / "src" / "version.hpp"
     text = path.read_text(encoding="utf-8")
-    pattern = r'^#define CODEPROTECTOR_VERSION "([0-9]+\.[0-9]+\.)([0-9]+)"$'
+    pattern = r'^#define CODEPROTECTOR_VERSION "([0-9]+\.[0-9]+\.)([0-9]+)(?:stable)?"$'
     matches = list(re.finditer(pattern, text, re.MULTILINE))
     if len(matches) != 1:
         raise SystemExit("Expected one CODEPROTECTOR_VERSION in src/version.hpp")

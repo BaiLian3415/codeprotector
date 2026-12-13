@@ -1,98 +1,55 @@
 #include "files.hpp"
 
-#include <openssl/crypto.h>
-#include <openssl/rand.h>
-
 #include <algorithm>
 #include <cerrno>
 #include <cstring>
 #include <fcntl.h>
 #include <fstream>
+#include <random>
 #include <stdexcept>
-#include <string>
-#include <sys/stat.h>
 
 #ifdef _WIN32
 #include <cstdint>
 #include <io.h>
-#include <memory>
 #include <new>
 #include <windows.h>
-#include <aclapi.h>
-#include <sddl.h>
 #else
 #include <cstdio>
+#include <sys/stat.h>
 #include <unistd.h>
 #endif
 
 namespace cp {
 namespace fs = std::filesystem;
 
-namespace {
-
-constexpr std::size_t chunk_size = 64 * 1024;
-
-struct ReadBuffer {
-    unsigned char bytes[chunk_size];
-    ~ReadBuffer() { OPENSSL_cleanse(bytes, sizeof(bytes)); }
-};
-
-std::ifstream open_input(const fs::path& path) {
+std::string read_source(const fs::path& path) {
+    // libclang keeps both tokens and an AST, so bound the main source before parsing it.
+    constexpr std::size_t limit = 8u * 1024 * 1024;
     if (!fs::is_regular_file(path)) {
-        throw std::runtime_error("找不到输入文件或文件类型不受支持");
+        throw std::runtime_error("请输入一个存在的 C++ 源文件");
     }
-    std::ifstream in(path, std::ios::binary);
-    if (!in) {
-        throw std::runtime_error("无法打开输入文件");
-    }
-    return in;
-}
-
-bool at_end(std::ifstream& in) {
-    return in && in.peek() == std::ifstream::traits_type::eof() && !in.bad();
-}
-
-}  // namespace
-
-Bytes read_file(const fs::path& path, std::size_t limit) {
-    auto in = open_input(path);
-    in.seekg(0, std::ios::end);
+    std::ifstream in(path, std::ios::binary | std::ios::ate);
     const std::streamoff length = in.tellg();
     if (!in || length < 0) {
         throw std::runtime_error("无法打开输入文件");
     }
-    if (static_cast<std::uintmax_t>(length) > limit) {
-        throw std::runtime_error("输入文件超过大小限制");
+    if (length > static_cast<std::streamoff>(limit)) {
+        throw std::runtime_error("源文件超过 8 MiB");
     }
-    Bytes data(static_cast<std::size_t>(length));
-    in.seekg(0);
-    if (length > 0) {
-        in.read(reinterpret_cast<char*>(data.data()), length);
+    std::string data(static_cast<std::size_t>(length), '\0');
+    if (!in.seekg(0) || !in.read(data.data(), length) ||
+        in.peek() != std::ifstream::traits_type::eof() || in.bad()) {
+        throw std::runtime_error("读取失败或源文件在读取时发生变化");
     }
-    if (!at_end(in)) {
-        if (!data.empty()) {
-            OPENSSL_cleanse(data.data(), data.size());
-        }
-        throw std::runtime_error("读取失败或文件大小在读取时发生变化");
+    if (data.empty() || data.find('\0') != std::string::npos) {
+        throw std::runtime_error("请输入非空的 UTF-8 C++ 源文件");
     }
     return data;
 }
 
-// Reopen the path to catch replacements as well as same-size edits.
-void require_unchanged(const fs::path& path, const Bytes& expected) {
-    auto in = open_input(path);
-    ReadBuffer buffer;
-    std::size_t offset = 0;
-    while (offset < expected.size()) {
-        const auto count = (std::min)(chunk_size, expected.size() - offset);
-        if (!in.read(reinterpret_cast<char*>(buffer.bytes), static_cast<std::streamsize>(count)) ||
-            CRYPTO_memcmp(buffer.bytes, expected.data() + offset, count) != 0) {
-            break;
-        }
-        offset += count;
-    }
-    if (offset != expected.size() || !at_end(in)) {
-        throw std::runtime_error("输入文件在处理过程中发生变化或无法完整读取，请重试");
+void require_unchanged(const fs::path& path, const std::string& expected) {
+    if (read_source(path) != expected) {
+        throw std::runtime_error("源文件在混淆过程中发生变化，请重试");
     }
 }
 
@@ -103,94 +60,29 @@ constexpr auto create_error = "无法在目标目录创建临时文件，请检�
 constexpr auto publish_error = "无法安全保存输出文件，请检查目标目录和文件系统";
 
 fs::path temporary_name() {
-    unsigned char random[16];
-    if (RAND_bytes(random, sizeof(random)) != 1) {
-        throw std::runtime_error("无法生成临时文件名");
-    }
+    std::random_device random;
     constexpr char hex[] = "0123456789abcdef";
     std::string name = ".codeprotector-";
-    for (auto byte : random) {
-        name += hex[byte >> 4];
-        name += hex[byte & 15];
+    for (unsigned i = 0; i < 32; ++i) {
+        name += hex[random() & 15u];
     }
     return name + ".tmp";
 }
 
 #ifdef _WIN32
-auto owner_security_descriptor() {
-    constexpr auto error = "无法设置仅当前用户可访问的输出权限";
-    HANDLE raw_token = nullptr;
-    if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &raw_token)) {
-        throw std::runtime_error(error);
-    }
-    const std::unique_ptr<void, decltype(&CloseHandle)> token(raw_token, CloseHandle);
-    struct {
-        TOKEN_USER user;
-        BYTE sid[SECURITY_MAX_SID_SIZE];
-    } identity{};
-    DWORD length = 0;
-    LPWSTR raw_sid = nullptr;
-    if (!GetTokenInformation(token.get(), TokenUser, &identity, sizeof(identity), &length) ||
-        !ConvertSidToStringSidW(identity.user.User.Sid, &raw_sid)) {
-        throw std::runtime_error(error);
-    }
-    const std::unique_ptr<wchar_t, decltype(&LocalFree)> sid(raw_sid, LocalFree);
-    const std::wstring user_sid(sid.get());
-    // Set the owner explicitly and protect the DACL from directory inheritance.
-    const auto sddl = L"O:" + user_sid + L"D:P(A;;FA;;;" + user_sid + L")";
-    PSECURITY_DESCRIPTOR descriptor = nullptr;
-    if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(
-            sddl.c_str(), SDDL_REVISION_1, &descriptor, nullptr)) {
-        throw std::runtime_error(error);
-    }
-    return std::unique_ptr<void, decltype(&LocalFree)>(descriptor, LocalFree);
-}
-
-bool has_owner_access_only(HANDLE file, PSECURITY_DESCRIPTOR expected) {
-    PSID expected_owner = nullptr;
-    BOOL defaulted = FALSE;
-    if (!GetSecurityDescriptorOwner(expected, &expected_owner, &defaulted)) {
-        return false;
-    }
-
-    PSID owner = nullptr;
-    PACL acl = nullptr;
-    PSECURITY_DESCRIPTOR raw_descriptor = nullptr;
-    const auto error = GetSecurityInfo(file, SE_FILE_OBJECT,
-                                       OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
-                                       &owner, nullptr, &acl, nullptr, &raw_descriptor);
-    const std::unique_ptr<void, decltype(&LocalFree)> descriptor(raw_descriptor, LocalFree);
-    SECURITY_DESCRIPTOR_CONTROL control{};
-    DWORD revision = 0;
-    void* entry = nullptr;
-    if (error != ERROR_SUCCESS || !owner || !EqualSid(owner, expected_owner) ||
-        !GetSecurityDescriptorControl(descriptor.get(), &control, &revision) ||
-        !(control & SE_DACL_PROTECTED) || !acl || acl->AceCount != 1 || !GetAce(acl, 0, &entry)) {
-        return false;
-    }
-    auto* ace = static_cast<ACCESS_ALLOWED_ACE*>(entry);
-    return ace->Header.AceType == ACCESS_ALLOWED_ACE_TYPE && ace->Header.AceFlags == 0 &&
-           ace->Mask == FILE_ALL_ACCESS && EqualSid(&ace->SidStart, expected_owner);
-}
-
 bool delete_on_close(HANDLE file, bool remove) {
     FILE_DISPOSITION_INFO disposition{static_cast<BOOLEAN>(remove)};
     return SetFileInformationByHandle(file, FileDispositionInfo,
                                       &disposition, sizeof(disposition)) != 0;
 }
 
-int open_stage(const fs::path& destination, OutputAccess access) {
+int open_stage(const fs::path& destination) {
     if (destination.relative_path().native().find(L':') != std::wstring::npos) {
         throw std::runtime_error("不支持写入备用数据流");
     }
     const auto path = destination.parent_path() / temporary_name();
-    std::unique_ptr<void, decltype(&LocalFree)> descriptor(nullptr, LocalFree);
-    if (access == OutputAccess::owner_only) {
-        descriptor = owner_security_descriptor();
-    }
-    SECURITY_ATTRIBUTES attributes{sizeof(SECURITY_ATTRIBUTES), descriptor.get(), FALSE};
     const auto file = CreateFileW(path.c_str(), GENERIC_READ | GENERIC_WRITE | DELETE,
-                                  0, &attributes, CREATE_NEW,
+                                  0, nullptr, CREATE_NEW,
                                   FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
     if (file == INVALID_HANDLE_VALUE) {
         throw std::runtime_error(create_error);
@@ -199,10 +91,6 @@ int open_stage(const fs::path& destination, OutputAccess access) {
     if (!delete_on_close(file, true)) {
         CloseHandle(file);
         throw std::runtime_error("无法设置临时文件自动清理");
-    }
-    if (descriptor && !has_owner_access_only(file, descriptor.get())) {
-        CloseHandle(file);
-        throw std::runtime_error("无法确认敏感输出仅当前用户可访问，请使用支持 Windows ACL 的位置");
     }
     const auto fd = _open_osfhandle(reinterpret_cast<std::intptr_t>(file),
                                    _O_RDWR | _O_BINARY | _O_NOINHERIT);
@@ -214,9 +102,8 @@ int open_stage(const fs::path& destination, OutputAccess access) {
 }
 #endif
 
-// Verify the bytes behind the same open descriptor. Never reopen a temporary
-// pathname to decide whether sensitive output can be published.
-void write_and_check(int fd, const Bytes& data) {
+// Compare the staged file with the validated source before publishing it.
+void write_and_check(int fd, const std::string& data) {
     for (std::size_t offset = 0; offset < data.size();) {
         const auto remaining = data.size() - offset;
 #ifdef _WIN32
@@ -240,13 +127,14 @@ void write_and_check(int fd, const Bytes& data) {
         throw std::runtime_error("无法同步或定位输出文件");
     }
 
-    ReadBuffer buffer;
+    constexpr std::size_t chunk_size = 64 * 1024;
+    char buffer[chunk_size];
     std::size_t offset = 0;
     for (;;) {
 #ifdef _WIN32
-        const auto n = _read(fd, buffer.bytes, static_cast<unsigned>(chunk_size));
+        const auto n = _read(fd, buffer, static_cast<unsigned>(chunk_size));
 #else
-        const auto n = ::read(fd, buffer.bytes, chunk_size);
+        const auto n = ::read(fd, buffer, chunk_size);
 #endif
         if (n < 0 && errno == EINTR) {
             continue;
@@ -255,28 +143,27 @@ void write_and_check(int fd, const Bytes& data) {
             return;
         }
         if (n <= 0 || static_cast<std::size_t>(n) > data.size() - offset ||
-            CRYPTO_memcmp(buffer.bytes, data.data() + offset, static_cast<std::size_t>(n)) != 0) {
+            std::memcmp(buffer, data.data() + offset, static_cast<std::size_t>(n)) != 0) {
             throw std::runtime_error("输出文件回读校验失败");
         }
         offset += static_cast<std::size_t>(n);
     }
 }
 
-// Both the staged file and any uncommitted key-pair output remain ours until
-// keep(). Publishing never replaces an existing name, even a dangling symlink.
+// Publish without replacing an existing name, even a dangling symlink.
 class StagedFile {
 public:
     StagedFile() = default;
     StagedFile(const StagedFile&) = delete;
     StagedFile& operator=(const StagedFile&) = delete;
 
-    void prepare(const fs::path& path, const Bytes& data, OutputAccess access) {
+    void prepare(const fs::path& path, const std::string& data) {
         if (!path.has_filename() || path.filename() == "." || path.filename() == "..") {
             throw std::runtime_error("输出文件名无效");
         }
 #ifdef _WIN32
         destination_ = fs::absolute(path);
-        fd_ = open_stage(destination_, access);
+        fd_ = open_stage(destination_);
 #else
         destination_ = path.filename();
         const auto parent = path.has_parent_path() ? path.parent_path() : fs::path(".");
@@ -302,14 +189,6 @@ public:
         if (fd_ < 0) {
             throw std::runtime_error(create_error);
         }
-        if (access == OutputAccess::owner_only) {
-            struct stat status{};
-            if (::fstat(fd_, &status) != 0 || !S_ISREG(status.st_mode) ||
-                status.st_uid != ::geteuid() || !(status.st_mode & S_IRUSR) ||
-                (status.st_mode & (S_IRWXG | S_IRWXO))) {
-                throw std::runtime_error("无法确认敏感输出仅当前用户可读，请检查权限和文件系统");
-            }
-        }
 #endif
         write_and_check(fd_, data);
     }
@@ -317,7 +196,7 @@ public:
     void publish() {
 #ifdef _WIN32
         const auto name_bytes = destination_.native().size() * sizeof(wchar_t);
-        Bytes storage(sizeof(FILE_RENAME_INFO) + name_bytes);
+        std::string storage(sizeof(FILE_RENAME_INFO) + name_bytes, '\0');
         auto* info = new (storage.data()) FILE_RENAME_INFO{};
         info->ReplaceIfExists = FALSE;
         info->FileNameLength = static_cast<DWORD>(name_bytes);
@@ -422,21 +301,11 @@ private:
 
 }  // namespace
 
-void save_file(const fs::path& path, const Bytes& data, OutputAccess access) {
+void save_source(const fs::path& path, const std::string& source) {
     StagedFile file;
-    file.prepare(path, data, access);
+    file.prepare(path, source);
     file.publish();
     file.keep();
-}
-
-void save_keys(const fs::path& priv, const fs::path& pub, const KeyPair& keys) {
-    StagedFile private_file, public_file;
-    private_file.prepare(priv, keys.private_pem, OutputAccess::owner_only);
-    public_file.prepare(pub, keys.public_pem, OutputAccess::standard);
-    public_file.publish();
-    private_file.publish();
-    public_file.keep();
-    private_file.keep();
 }
 
 }  // namespace cp

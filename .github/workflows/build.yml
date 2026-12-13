@@ -25,18 +25,17 @@ jobs:
 
       - name: Configure Linux
         if: runner.os == 'Linux'
-        run: cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang-18 libclang-18-dev
+          cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DCLANG_EXECUTABLE=/usr/bin/clang-18
 
       - name: Configure Windows x64
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
-          $root = Split-Path (Get-Command vcpkg.exe).Source
-          vcpkg install openssl:x64-windows-static
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          New-Item -Type Directory -Path dist
-          Copy-Item "$root/installed/x64-windows-static/share/openssl/copyright" dist/OpenSSL-LICENSE.txt
-          cmake -S . -B build -A x64 "-DCMAKE_TOOLCHAIN_FILE=$root/scripts/buildsystems/vcpkg.cmake" -DVCPKG_TARGET_TRIPLET=x64-windows-static
+          $clang = Join-Path $env:ProgramFiles 'LLVM\bin\clang.exe'
+          cmake -S . -B build -A x64 "-DCLANG_EXECUTABLE=$clang"
 
       - name: Build
         run: cmake --build build --config Release --parallel
@@ -44,20 +43,35 @@ jobs:
       - name: Test
         run: ctest --test-dir build -C Release --output-on-failure
 
+      - name: Verify generated C++ with Clang
+        if: runner.os == 'Linux'
+        run: python3 tests/test_cli.py ./build/codeprotector /usr/bin/clang++-18 -v
+
       - name: Package Windows executable
         id: package
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
-          $banner = & .\build\Release\codeprotector.exe --version
-          if ($banner -match '^CodeProtector ([0-9]+\.[0-9]+\.[0-9]+)$') {
-            "version=$($Matches[1])" >> $env:GITHUB_OUTPUT
-          } else {
+          $ErrorActionPreference = 'Stop'
+          cmake --install build --config Release --prefix dist
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $banner = & .\dist\codeprotector.exe --version
+          if ($banner -notmatch '^CodeProtector ([0-9]+\.[0-9]+\.[0-9]+(?:stable)?)$') {
             throw "Invalid version output"
           }
-          Copy-Item build/Release/codeprotector.exe,README.md,LICENSE dist/
-          $hash = (Get-FileHash dist/codeprotector.exe -Algorithm SHA256).Hash
-          "$hash  codeprotector.exe" | Set-Content -Encoding ascii dist/SHA256SUMS.txt
+          $version = $Matches[1]
+          "version=$version" >> $env:GITHUB_OUTPUT
+          & .\dist\codeprotector.exe obfuscate dist/examples/fibonacci.cpp dist/examples/fibonacci.obf.cpp --seed 42
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & "$env:ProgramFiles\LLVM\bin\clang++.exe" -std=c++17 dist/examples/fibonacci.obf.cpp -o dist/examples/fibonacci.exe
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $result = & .\dist\examples\fibonacci.exe
+          if ($LASTEXITCODE -ne 0 -or $result -ne '0 1 1 2 3 5 8 13 21 34') { throw 'Incorrect output' }
+          $checksums = foreach ($name in 'codeprotector.exe','libclang.dll','examples/fibonacci.exe','examples/fibonacci.obf.cpp') {
+            $hash = (Get-FileHash "dist/$name" -Algorithm SHA256).Hash
+            "$hash  $name"
+          }
+          $checksums | Set-Content -Encoding ascii dist/SHA256SUMS.txt
 
       - uses: actions/upload-artifact@v7
         if: runner.os == 'Windows'
