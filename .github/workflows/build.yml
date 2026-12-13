@@ -1,0 +1,67 @@
+name: Build and test
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Test on ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, windows-2025]
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Configure Linux
+        if: runner.os == 'Linux'
+        run: cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+
+      - name: Configure Windows x64
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $root = Split-Path (Get-Command vcpkg.exe).Source
+          vcpkg install openssl:x64-windows-static
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          New-Item -Type Directory -Path dist
+          Copy-Item "$root/installed/x64-windows-static/share/openssl/copyright" dist/OpenSSL-LICENSE.txt
+          cmake -S . -B build -A x64 "-DCMAKE_TOOLCHAIN_FILE=$root/scripts/buildsystems/vcpkg.cmake" -DVCPKG_TARGET_TRIPLET=x64-windows-static
+
+      - name: Build
+        run: cmake --build build --config Release --parallel
+
+      - name: Test
+        run: ctest --test-dir build -C Release --output-on-failure
+
+      - name: Package Windows executable
+        id: package
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $banner = & .\build\Release\codeprotector.exe --version
+          if ($banner -match '^CodeProtector ([0-9]+\.[0-9]+\.[0-9]+)$') {
+            "version=$($Matches[1])" >> $env:GITHUB_OUTPUT
+          } else {
+            throw "Invalid version output"
+          }
+          Copy-Item build/Release/codeprotector.exe,README.md,LICENSE dist/
+          $hash = (Get-FileHash dist/codeprotector.exe -Algorithm SHA256).Hash
+          "$hash  codeprotector.exe" | Set-Content -Encoding ascii dist/SHA256SUMS.txt
+
+      - uses: actions/upload-artifact@v7
+        if: runner.os == 'Windows'
+        with:
+          name: CodeProtector-${{ steps.package.outputs.version }}-windows-x64
+          path: dist/
+          if-no-files-found: error
