@@ -199,7 +199,8 @@ KeyPair generate_keys(const std::string& password) {
     return {bio_bytes(priv.get()), bio_bytes(pub.get())};
 }
 
-Bytes sign(const Bytes& data, const Bytes& private_pem, const std::string& password) {
+Bytes sign(const Bytes& data, const Bytes& private_pem, const std::string& password,
+           const std::optional<std::string>& expected_fingerprint) {
     auto encrypted = read_pem_key(private_pem, PEM_STRING_PKCS8, d2i_X509_SIG, X509_SIG_free);
     check_private_key_cost(encrypted.get());
     auto info = checked(
@@ -208,6 +209,9 @@ Bytes sign(const Bytes& data, const Bytes& private_pem, const std::string& passw
     auto key = checked(EVP_PKCS82PKEY(info.get()), EVP_PKEY_free, "无法解析私钥");
     if (EVP_PKEY_is_a(key.get(), "ED25519") != 1) {
         throw std::runtime_error("需要 Ed25519 私钥");
+    }
+    if (expected_fingerprint && spki_fingerprint(key.get()) != *expected_fingerprint) {
+        throw SigningKeyMismatch("签名失败，私钥对应的公钥指纹与指定指纹不匹配。");
     }
 
     auto ctx = checked(EVP_MD_CTX_new(), EVP_MD_CTX_free, "无法分配签名上下文");

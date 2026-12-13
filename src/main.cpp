@@ -4,8 +4,10 @@
 #include <openssl/crypto.h>
 #include <openssl/evp.h>
 
+#include <algorithm>
 #include <cstring>
 #include <iostream>
+#include <optional>
 #include <stdexcept>
 
 #ifdef _WIN32
@@ -27,7 +29,7 @@ constexpr auto usage = "CodeProtector " CODEPROTECTOR_VERSION R"(  |  单文件�
   codeprotector encrypt 原文件 密文 [--password-stdin]
   codeprotector decrypt 密文 还原文件 [--password-stdin]
   codeprotector keygen 私钥.pem 公钥.pem [--password-stdin]
-  codeprotector sign 文件 私钥.pem 签名.sig [--password-stdin]
+  codeprotector sign 文件 私钥.pem 签名.sig [--fingerprint 可信公钥指纹] [--password-stdin]
   codeprotector fingerprint 公钥.pem
   codeprotector verify 文件 公钥.pem 签名.sig [--fingerprint 可信公钥指纹]
 
@@ -143,6 +145,21 @@ int run(std::vector<fs::path> args) {
     if (from_pipe) {
         args.pop_back();
     }
+    std::optional<std::string> expected;
+    if (args.size() == 6 && (args[0] == "sign" || args[0] == "verify") &&
+        args[4] == "--fingerprint") {
+        expected = normalize_fingerprint(args[5]);
+        if (expected->empty()) {
+            std::cerr << "公钥指纹必须为 64 个十六进制字符。\n";
+            return 2;
+        }
+        args.resize(4);
+    }
+    // A misplaced option must never become the signature path of an unpinned command.
+    const bool signature_args = args.size() == 4 &&
+        std::none_of(args.begin() + 1, args.end(), [](const fs::path& path) {
+            return path == "--fingerprint" || path == "--password-stdin";
+        });
     Password password;
     if (args.size() == 3 && (args[0] == "encrypt" || args[0] == "decrypt")) {
         const bool encrypting = args[0] == "encrypt";
@@ -166,36 +183,28 @@ int run(std::vector<fs::path> args) {
         password.clear();
         cp::save_keys(args[1], args[2], keys);
         std::cout << "已生成 Ed25519 密钥对。请保密保存私钥和密码。\n";
-    } else if (args.size() == 4 && args[0] == "sign") {
+    } else if (signature_args && args[0] == "sign") {
         const auto key = cp::read_file(args[2], pem_limit);
         password.read(from_pipe, false);
         const auto input = cp::read_file(args[1]);
-        const auto signature = cp::sign(input, key, password.value);
+        const auto signature = cp::sign(input, key, password.value, expected);
         password.clear();
         cp::save_file(args[3], signature);
-        std::cout << "已生成独立签名，原文件未修改。\n";
+        std::cout << (expected ? "公钥指纹匹配，已生成独立签名。\n"
+                              : "已生成独立签名，原文件未修改。\n");
     } else if (args.size() == 2 && args[0] == "fingerprint" && !from_pipe) {
         std::cout << cp::fingerprint(cp::read_file(args[1], pem_limit)) << '\n';
-    } else if ((args.size() == 4 || (args.size() == 6 && args[4] == "--fingerprint")) &&
-               args[0] == "verify" && !from_pipe) {
-        std::string expected;
-        if (args.size() == 6) {
-            expected = normalize_fingerprint(args[5]);
-            if (expected.empty()) {
-                std::cerr << "公钥指纹必须为 64 个十六进制字符。\n";
-                return 2;
-            }
-        }
+    } else if (signature_args && args[0] == "verify" && !from_pipe) {
         const auto input = cp::read_file(args[1]);
         const auto key = cp::read_file(args[2], pem_limit);
         if (fs::file_size(args[3]) != 64 ||
-            !cp::verify(input, key, cp::read_file(args[3], 64), expected)) {
-            std::cerr << (expected.empty() ? "验签失败，文件、签名和公钥不匹配。\n"
-                                           : "验签失败，公钥指纹或文件签名不匹配。\n");
+            !cp::verify(input, key, cp::read_file(args[3], 64), expected.value_or(""))) {
+            std::cerr << (expected ? "验签失败，公钥指纹或文件签名不匹配。\n"
+                                  : "验签失败，文件、签名和公钥不匹配。\n");
             return 1;
         }
-        std::cout << (expected.empty() ? "验签通过，文件内容与该公钥对应的签名一致。\n"
-                                       : "验签通过，公钥指纹和文件签名均匹配。\n");
+        std::cout << (expected ? "验签通过，公钥指纹和文件签名均匹配。\n"
+                              : "验签通过，文件内容与该公钥对应的签名一致。\n");
     } else {
         std::cerr << usage;
         return 2;
@@ -227,6 +236,9 @@ int main(int argc, char** argv) {
 #endif
     try {
         return run(std::vector<fs::path>(argv + 1, argv + argc));
+    } catch (const cp::SigningKeyMismatch& error) {
+        std::cerr << error.what() << '\n';
+        return 1;
     } catch (const std::exception& error) {
         std::cerr << "错误：" << error.what() << '\n';
         return 3;

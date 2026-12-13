@@ -246,6 +246,43 @@ class CommandTests(unittest.TestCase):
         self.invoke(*replaced)
         self.invoke(*replaced, "--fingerprint", pin, status=1)
 
+    def test_sign_fingerprint(self):
+        key, pub, sig = (self.root / name for name in ("key.pem", "pub.pem", "data.sig"))
+        self.invoke("keygen", key, pub, password=PASSWORD)
+        pin = self.invoke("fingerprint", pub).strip().decode("ascii")
+        sign = ("sign", self.source, key)
+        self.invoke(*sign, sig, password=PASSWORD)
+        for index, value in enumerate((pin, pin.upper(), pin[:32].upper() + pin[32:])):
+            pinned = self.root / f"pinned-{index}.sig"
+            self.invoke(*sign, pinned, "--fingerprint", value, password=PASSWORD)
+            self.assertEqual(pinned.read_bytes(), sig.read_bytes())
+            self.invoke("verify", self.source, pub, pinned, "--fingerprint", pin)
+
+        self.invoke("keygen", "other.key", "other.pem", password=PASSWORD)
+        out = self.root / "rejected.sig"
+        for private, password, status in (("other.key", PASSWORD, 1), (key, WRONG, 3)):
+            self.invoke("sign", self.source, private, out, "--fingerprint", pin,
+                        password=password, status=status)
+            self.assertFalse(out.exists())
+        out.write_bytes(b"keep")
+        self.invoke(*sign, out, "--fingerprint", pin, password=PASSWORD, status=3)
+        self.assertEqual(out.read_bytes(), b"keep")
+
+    def test_sign_fingerprint_usage(self):
+        sign = ("sign", self.source, "missing.key")
+        out = self.root / "data.sig"
+        pin = "a" * 64
+        # Bad arguments must be rejected before opening the key or reading a password.
+        self.invoke(*sign, "--fingerprint", password=b"", status=2)
+        for options in (("--fingerprint",), ("--unknown", pin),
+                        ("--fingerprint", pin, "--fingerprint", pin),
+                        ("--fingerprint", pin, "--password-stdin")):
+            self.invoke(*sign, out, *options, password=b"", status=2)
+        for malformed in ("", pin[:-1], pin + "0", "z" + pin[1:]):
+            self.invoke(*sign, out, "--fingerprint", malformed, password=b"", status=2)
+        self.assertFalse(out.exists())
+        self.assertFalse((self.root / "--fingerprint").exists())
+
     def test_single_pem_key_required(self):
         def invalid_pems(pem, other):
             lines = pem.splitlines()

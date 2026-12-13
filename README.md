@@ -46,6 +46,13 @@
 .\codeprotector.exe fingerprint "$HOME\signing-public.pem"
 ```
 
+从 1.0.8 开始，发布者也可以在签名时提供预先保存的可信公钥指纹。程序会从解密后的私钥计算对应的公钥指纹。若指纹不匹配，`sign` 返回退出码 1，且不会生成签名文件。脚本调用时将 `--password-stdin` 放在指纹之后。
+
+```powershell
+$pin = Read-Host "粘贴预先保存的发布公钥指纹"
+.\codeprotector.exe sign app.exe "$HOME\signing-private.pem" app.pinned.sig --fingerprint "$pin"
+```
+
 接收者先取得并保存该指纹。每次下载新版文件、签名和公钥后，用已保存的指纹验签。
 
 ```powershell
