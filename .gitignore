@@ -66,3 +66,11 @@ vcpkg_installed/
 # test output & cache
 Testing/
 .cache/
+
+# CodeProtector local outputs and signing keys
+*.pem
+*.key
+*.p8
+*.sig
+*.cprotect
+__pycache__/
