@@ -74,6 +74,18 @@ class CommandTests(unittest.TestCase):
         self.invoke("decrypt", box, out, password=PASSWORD)
         self.assertEqual(out.read_bytes(), b"int main() { return 42; }\n")
 
+    def test_v2_compatibility(self):
+        # Generated with hashlib.scrypt and AESGCM, using salt 00..0f and nonce 10..1b.
+        box = self.root / "v2.cprotect"
+        box.write_bytes(bytes.fromhex(
+            "4350524f54454302000102030405060708090a0b0c0d0e0f1011121314151617"
+            "18191a1b389facecca72611d10cf75b71d47b669722a339a210917b86ac78682"
+            "215b140013ccc01d317342b06962"
+        ))
+        out = self.root / "v2.cpp"
+        self.invoke("decrypt", box, out, password=PASSWORD)
+        self.assertEqual(out.read_bytes(), b"int main() { return 42; }\n")
+
     def test_round_trip(self):
         for content in (DATA, b""):
             with self.subTest(size=len(content)):
@@ -81,14 +93,16 @@ class CommandTests(unittest.TestCase):
                 encrypted = self.root / f"{len(content)}.enc"
                 restored = encrypted.with_suffix(".out")
                 self.invoke("encrypt", self.source, encrypted, password=PASSWORD)
-                self.assertNotIn(MARKER, encrypted.read_bytes())
+                ciphertext = encrypted.read_bytes()
+                self.assertTrue(ciphertext.startswith(b"CPROTEC\x02"))
+                self.assertNotIn(MARKER, ciphertext)
                 self.invoke("decrypt", encrypted, restored, password=PASSWORD)
                 self.assertEqual(restored.read_bytes(), content)
                 self.assertEqual(self.source.read_bytes(), content)
                 if content:
                     second = self.root / "second.enc"
                     self.invoke("encrypt", self.source, second, password=PASSWORD)
-                    self.assertNotEqual(encrypted.read_bytes(), second.read_bytes())
+                    self.assertNotEqual(ciphertext, second.read_bytes())
 
     def test_authentication_failure_leaves_no_output(self):
         box, out = self.root / "box", self.root / "out"
@@ -96,8 +110,9 @@ class CommandTests(unittest.TestCase):
         data = box.read_bytes()
         self.invoke("decrypt", box, out, password=WRONG, status=3)
         self.assertFalse(out.exists())
-        for bad in (flipped(data, 0), flipped(data, 8), flipped(data, 24),
-                    flipped(data, len(data) // 2),
+        downgraded = b"CPROTEC\x01" + data[8:]
+        for bad in (flipped(data, 0), downgraded, flipped(data, 8),
+                    flipped(data, 24), flipped(data, len(data) // 2),
                     flipped(data, -1), data[:-1], data[:8], data + b"!"):
             box.write_bytes(bad)
             self.invoke("decrypt", box, out, password=PASSWORD, status=3)

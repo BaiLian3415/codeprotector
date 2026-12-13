@@ -55,7 +55,7 @@ $pin = Read-Host "粘贴已通过可信渠道确认的公钥指纹"
 
 ## 构建和测试
 
-需要 C++17 编译器、OpenSSL 3 的开发文件和 CMake 3.20 以上版本。集成测试使用 Python 3.8 以上版本的标准库。仅构建程序可在配置时加 `-DBUILD_TESTING=OFF`。
+需要 C++17 编译器、支持 scrypt 的 OpenSSL 3 开发文件和 CMake 3.20 以上版本。集成测试使用 Python 3.8 以上版本的标准库。仅构建程序可在配置时加 `-DBUILD_TESTING=OFF`。
 
 ### Windows x64
 
@@ -104,13 +104,16 @@ python3 tests/test_cli.py ./build/codeprotector -v
 
 ## 格式与限制
 
-| 数据 | v1 格式 |
+| 数据 | 格式 |
 | --- | --- |
-| 密文 | 8 字节标识（ASCII `CPROTEC` 和版本字节 `01`）、16 字节随机盐、12 字节随机 nonce、等长密文、16 字节 GCM 标签 |
-| 文件密钥 | PBKDF2-HMAC-SHA256，600,000 次迭代，输出 32 字节 |
+| 密文 | 8 字节标识（ASCII `CPROTEC` 和版本字节 `01` 或 `02`）、16 字节随机盐、12 字节随机 nonce、等长密文、16 字节 GCM 标签 |
+| v2 文件密钥 | scrypt，`N = 2^17`、`r = 8`、`p = 1`，输出 32 字节，派生时约需 128 MiB 内存 |
+| v1 文件密钥 | PBKDF2-HMAC-SHA256，600,000 次迭代，输出 32 字节 |
 | 加密 | AES-256-GCM，前 36 字节作为附加认证数据。通过认证后才创建输出文件 |
 | 密钥 | Ed25519，加密 PKCS#8 PEM 私钥和 SPKI PEM 公钥。密钥文件上限为 64 KiB |
 | 签名 | 64 字节原始 Ed25519 签名，兼容 OpenSSL 3 |
+
+从 1.0.2 开始，新加密文件使用 v2 格式，解密同时支持 v1 和 v2。打开 v2 文件需要 1.0.2 或更新版本。
 
 工具在内存中处理整个文件。请在可信目录中操作，避免处理中修改文件。Linux 新建文件的权限至多为 `0600`，Windows 使用所在目录的访问控制。解密后的文件需按原项目要求设置权限。工具不会隐藏文件大小，也不提供运行时防反编译功能。
 
@@ -124,7 +127,7 @@ openssl pkeyutl -verify -pubin -inkey signing-public.pem -rawin -in app.exe -sig
 
 每次交付新版本运行一次 `python tools/bump_patch.py`，只递增补丁号，例如 `1.0.0 → 1.0.1 → 1.0.2`。同一版本的重新构建保持版本号不变。`src/version.hpp` 同时为 CMake、命令行和 Windows 构建包提供版本号。
 
-程序版本与密文格式版本独立。1.0.1 继续使用 v1 密文、原有密钥及独立签名格式。
+程序版本与密文格式版本独立。
 
 ## 许可证
 
