@@ -36,7 +36,7 @@ class CommandTests(unittest.TestCase):
         self.source = self.root / "源码 文件.bin"
         self.source.write_bytes(DATA)
 
-    def invoke(self, *args, password=None, status=0):
+    def invoke(self, *args, password=None, status=0, error=None):
         command = [str(EXE), *map(str, args)]
         if password is not None:
             command.append("--password-stdin")
@@ -50,6 +50,8 @@ class CommandTests(unittest.TestCase):
         self.assertNotIn(MARKER, output)
         self.assertNotIn(b"-----BEGIN ENCRYPTED PRIVATE KEY", output)
         self.assertEqual(result.returncode, status, (args, output))
+        if error is not None:
+            self.assertIn(error, result.stderr)
         return result.stdout.replace(b"\r\n", b"\n")
 
     def test_version(self):
@@ -293,6 +295,27 @@ class CommandTests(unittest.TestCase):
                 self.invoke("sign", self.source, key, accepted_signature, password=PASSWORD)
                 self.assertEqual(accepted_signature.read_bytes(), sig.read_bytes())
 
+    def assert_kdf_rejected(self, pem, original, replacement):
+        der = pem_der(pem)
+        self.assertEqual(der.count(original), 1)
+        changed = der.replace(original, replacement)
+        key = self.root / "invalid-cost.pem"
+        key.write_bytes(b"-----BEGIN ENCRYPTED PRIVATE KEY-----\n" +
+                        base64.encodebytes(changed) + b"-----END ENCRYPTED PRIVATE KEY-----\n")
+        self.invoke("sign", self.source, key, "rejected.sig", password=PASSWORD,
+                    status=3, error=b"KDF")
+        self.assertFalse((self.root / "rejected.sig").exists())
+
+    def test_scrypt_limits(self):
+        key = self.root / "key.pem"
+        self.invoke("keygen", key, "pub.pem", password=PASSWORD)
+        # Consecutive DER integers N, r and p. Keep the encoded lengths fixed.
+        original = bytes.fromhex("02024000 020108 020105")
+        for r, p in ((8, 33), (16, 1), (8, 0)):
+            with self.subTest(r=r, p=p):
+                replacement = bytes.fromhex("02024000 0201") + bytes([r, 2, 1, p])
+                self.assert_kdf_rejected(key.read_bytes(), original, replacement)
+
     def test_signatures(self):
         key, pub, sig = (self.root / name for name in ("key.pem", "pub.pem", "data.sig"))
         self.invoke("keygen", key, pub, password=PASSWORD)
@@ -325,6 +348,10 @@ class CommandTests(unittest.TestCase):
                            capture_output=True, timeout=15)
             self.invoke("sign", self.source, "legacy.pem", "legacy.sig", password=PASSWORD)
             self.assertEqual((self.root / "legacy.sig").read_bytes(), signature)
+            # Increase the PBKDF2 iteration count without changing the DER length.
+            self.assert_kdf_rejected((self.root / "legacy.pem").read_bytes(),
+                                     b"\x02\x03" + (600_000).to_bytes(3, "big"),
+                                     b"\x02\x03" + (5_000_001).to_bytes(3, "big"))
             (self.root / "data.bin").write_bytes(DATA)
             subprocess.run([openssl, "pkeyutl", "-verify", "-pubin", "-inkey", pub.name,
                             "-rawin", "-in", "data.bin", "-sigfile", sig.name],

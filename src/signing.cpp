@@ -6,6 +6,7 @@
 #include <openssl/x509.h>
 
 #include <climits>
+#include <cstdint>
 #include <memory>
 #include <stdexcept>
 #include <string_view>
@@ -14,6 +15,11 @@ namespace cp {
 namespace {
 
 constexpr std::size_t signature_size = 64;
+constexpr auto kdf_error = "私钥 KDF 参数无效或超出资源限制";
+constexpr std::uint64_t max_iterations = 5'000'000;
+constexpr std::uint64_t max_scrypt_work = 1u << 22;
+constexpr std::uint64_t max_scrypt_memory = 32u * 1024 * 1024;
+constexpr int max_scrypt_salt = 1024;
 
 template <typename T, typename D>
 auto checked(T* ptr, D deleter, const char* error) {
@@ -89,6 +95,60 @@ auto read_public_key(const Bytes& pem) {
     return key;
 }
 
+template <typename T>
+auto pbe_params(const X509_ALGOR* algorithm, const ASN1_ITEM* type, void (*deleter)(T*)) {
+    auto* params = static_cast<T*>(ASN1_TYPE_unpack_sequence(type, algorithm->parameter));
+    return checked(params, deleter, kdf_error);
+}
+
+std::uint64_t positive_integer(const ASN1_INTEGER* value) {
+    std::uint64_t result = 0;
+    if (!value || ASN1_INTEGER_get_uint64(&result, value) != 1 || result == 0) {
+        throw std::runtime_error(kdf_error);
+    }
+    return result;
+}
+
+void check_iterations(const ASN1_INTEGER* value) {
+    if (positive_integer(value) > max_iterations) {
+        throw std::runtime_error(kdf_error);
+    }
+}
+
+// PKCS#8 stores its own work factors. Check them before invoking the password KDF.
+void check_private_key_cost(const X509_SIG* encrypted) {
+    const X509_ALGOR* algorithm = nullptr;
+    X509_SIG_get0(encrypted, &algorithm, nullptr);
+    if (OBJ_obj2nid(algorithm->algorithm) != NID_pbes2) {
+        // Legacy PKCS#5 and PKCS#12 encryption schemes use PBEPARAM.
+        const auto pbe = pbe_params(algorithm, ASN1_ITEM_rptr(PBEPARAM), PBEPARAM_free);
+        check_iterations(pbe->iter);
+        return;
+    }
+
+    const auto pbe = pbe_params(algorithm, ASN1_ITEM_rptr(PBE2PARAM), PBE2PARAM_free);
+    const auto* kdf = pbe->keyfunc;
+    const int id = OBJ_obj2nid(kdf->algorithm);
+    if (id == NID_id_pbkdf2) {
+        const auto params = pbe_params(kdf, ASN1_ITEM_rptr(PBKDF2PARAM), PBKDF2PARAM_free);
+        check_iterations(params->iter);
+        return;
+    }
+    if (id != NID_id_scrypt) {
+        throw std::runtime_error("不支持的私钥 KDF");
+    }
+    const auto params = pbe_params(kdf, ASN1_ITEM_rptr(SCRYPT_PARAMS), SCRYPT_PARAMS_free);
+    const auto n = positive_integer(params->costParameter);
+    const auto r = positive_integer(params->blockSize);
+    const auto p = positive_integer(params->parallelizationParameter);
+    // The initial PBKDF2 pass processes the salt for each output block.
+    // Divide to avoid overflow and let OpenSSL validate memory with a null output.
+    if (ASN1_STRING_length(params->salt) > max_scrypt_salt || n > max_scrypt_work / r / p ||
+        EVP_PBE_scrypt(nullptr, 0, nullptr, 0, n, r, p, max_scrypt_memory, nullptr, 0) != 1) {
+        throw std::runtime_error(kdf_error);
+    }
+}
+
 // Hash the canonical SubjectPublicKeyInfo, independent of PEM line endings.
 std::string spki_fingerprint(EVP_PKEY* key) {
     auto bio = checked(BIO_new(BIO_s_mem()), BIO_free, "无法分配公钥缓冲区");
@@ -141,6 +201,7 @@ KeyPair generate_keys(const std::string& password) {
 
 Bytes sign(const Bytes& data, const Bytes& private_pem, const std::string& password) {
     auto encrypted = read_pem_key(private_pem, PEM_STRING_PKCS8, d2i_X509_SIG, X509_SIG_free);
+    check_private_key_cost(encrypted.get());
     auto info = checked(
         PKCS8_decrypt(encrypted.get(), password.data(), static_cast<int>(password.size())),
         PKCS8_PRIV_KEY_INFO_free, "私钥密码错误或文件损坏");
