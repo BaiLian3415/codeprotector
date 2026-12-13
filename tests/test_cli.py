@@ -5,10 +5,12 @@ import hashlib
 import os
 from pathlib import Path
 import re
+import select
 import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 
 
@@ -245,6 +247,39 @@ class CommandTests(unittest.TestCase):
         replaced = ("verify", self.source, "other.pem", "other.sig")
         self.invoke(*replaced)
         self.invoke(*replaced, "--fingerprint", pin, status=1)
+
+    @unittest.skipUnless(os.name == "posix", "select on pipes requires POSIX")
+    def test_sign_rejects_replaced_key(self):
+        key, other, sig = (self.root / name for name in ("key.pem", "other.pem", "data.sig"))
+        self.invoke("keygen", key, "pub.pem", password=PASSWORD)
+        self.invoke("keygen", other, "other.pub", password=PASSWORD)
+        original = key.stat()
+        self.assertEqual(other.stat().st_size, original.st_size)
+        os.utime(other, ns=(original.st_atime_ns, original.st_mtime_ns))
+
+        # The signer reads the key first. Hold back the password's newline until
+        # it has consumed the first bytes, so replacement is independent of timing.
+        command = [str(EXE), "sign", self.source, key, sig, "--password-stdin"]
+        read_fd, write_fd = os.pipe()
+        with os.fdopen(read_fd, "rb") as reader, os.fdopen(write_fd, "wb", buffering=0) as writer:
+            writer.write(PASSWORD)
+            with subprocess.Popen(command, stdin=reader, stdout=subprocess.PIPE,
+                                  stderr=subprocess.PIPE) as process:
+                try:
+                    deadline = time.monotonic() + 10
+                    while select.select([reader], [], [], 0)[0]:
+                        self.assertIsNone(process.poll())
+                        self.assertLess(time.monotonic(), deadline)
+                        time.sleep(0.01)
+                    other.replace(key)
+                    writer.write(b"\n")
+                    stdout, stderr = process.communicate(timeout=30)
+                finally:
+                    if process.poll() is None:
+                        process.kill()
+                self.assertEqual(process.returncode, 3, stderr)
+                self.assertEqual(stdout, b"")
+        self.assertFalse(sig.exists())
 
     def test_sign_fingerprint(self):
         key, pub, sig = (self.root / name for name in ("key.pem", "pub.pem", "data.sig"))

@@ -2,7 +2,9 @@
 
 #include <openssl/crypto.h>
 
+#include <algorithm>
 #include <cerrno>
+#include <cstring>
 #include <fcntl.h>
 #include <fstream>
 #include <stdexcept>
@@ -25,11 +27,28 @@
 namespace cp {
 namespace fs = std::filesystem;
 
-Bytes read_file(const fs::path& path, std::size_t limit) {
+namespace {
+
+std::ifstream open_input(const fs::path& path) {
     if (!fs::is_regular_file(path)) {
         throw std::runtime_error("找不到输入文件或文件类型不受支持");
     }
-    std::ifstream in(path, std::ios::binary | std::ios::ate);
+    std::ifstream in(path, std::ios::binary);
+    if (!in) {
+        throw std::runtime_error("无法打开输入文件");
+    }
+    return in;
+}
+
+bool at_end(std::ifstream& in) {
+    return in && in.peek() == std::ifstream::traits_type::eof() && !in.bad();
+}
+
+}  // namespace
+
+Bytes read_file(const fs::path& path, std::size_t limit) {
+    auto in = open_input(path);
+    in.seekg(0, std::ios::end);
     const std::streamoff length = in.tellg();
     if (!in || length < 0) {
         throw std::runtime_error("无法打开输入文件");
@@ -42,13 +61,35 @@ Bytes read_file(const fs::path& path, std::size_t limit) {
     if (length > 0) {
         in.read(reinterpret_cast<char*>(data.data()), length);
     }
-    if (!in || in.peek() != std::ifstream::traits_type::eof() || in.bad()) {
+    if (!at_end(in)) {
         if (!data.empty()) {
             OPENSSL_cleanse(data.data(), data.size());
         }
         throw std::runtime_error("读取失败或文件大小在读取时发生变化");
     }
     return data;
+}
+
+// Reopen the path to catch replacements as well as same-size edits.
+void require_unchanged(const fs::path& path, const Bytes& expected) {
+    auto in = open_input(path);
+    constexpr std::size_t chunk_size = 64 * 1024;
+    Bytes buffer((std::min)(chunk_size, expected.size()));
+    std::size_t offset = 0;
+    while (offset < expected.size()) {
+        const auto count = (std::min)(buffer.size(), expected.size() - offset);
+        if (!in.read(reinterpret_cast<char*>(buffer.data()), static_cast<std::streamsize>(count)) ||
+            std::memcmp(buffer.data(), expected.data() + offset, count) != 0) {
+            break;
+        }
+        offset += count;
+    }
+    if (!buffer.empty()) {
+        OPENSSL_cleanse(buffer.data(), buffer.size());
+    }
+    if (offset != expected.size() || !at_end(in)) {
+        throw std::runtime_error("输入文件在处理过程中发生变化或无法完整读取，请重试");
+    }
 }
 
 namespace {

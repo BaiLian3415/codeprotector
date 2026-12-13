@@ -189,6 +189,8 @@ int run(std::vector<fs::path> args) {
         const auto input = cp::read_file(args[1]);
         const auto signature = cp::sign(input, key, password.value, expected);
         password.clear();
+        cp::require_unchanged(args[2], key);
+        cp::require_unchanged(args[1], input);
         cp::save_file(args[3], signature);
         std::cout << (expected ? "公钥指纹匹配，已生成独立签名。\n"
                               : "已生成独立签名，原文件未修改。\n");
@@ -197,12 +199,15 @@ int run(std::vector<fs::path> args) {
     } else if (signature_args && args[0] == "verify" && !from_pipe) {
         const auto input = cp::read_file(args[1]);
         const auto key = cp::read_file(args[2], pem_limit);
-        if (fs::file_size(args[3]) != 64 ||
-            !cp::verify(input, key, cp::read_file(args[3], 64), expected.value_or(""))) {
+        const auto signature = fs::file_size(args[3]) == 64 ? cp::read_file(args[3], 64) : cp::Bytes{};
+        if (!cp::verify(input, key, signature, expected.value_or(""))) {
             std::cerr << (expected ? "验签失败，公钥指纹或文件签名不匹配。\n"
                                   : "验签失败，文件、签名和公钥不匹配。\n");
             return 1;
         }
+        cp::require_unchanged(args[2], key);
+        cp::require_unchanged(args[3], signature);
+        cp::require_unchanged(args[1], input);
         std::cout << (expected ? "验签通过，公钥指纹和文件签名均匹配。\n"
                               : "验签通过，文件内容与该公钥对应的签名一致。\n");
     } else {
