@@ -1,5 +1,7 @@
 #include "files.hpp"
 
+#include <openssl/crypto.h>
+
 #include <cerrno>
 #include <fcntl.h>
 #include <fstream>
@@ -35,6 +37,9 @@ Bytes read_file(const fs::path& path, std::size_t limit) {
         in.read(reinterpret_cast<char*>(data.data()), length);
     }
     if (!in || in.peek() != std::ifstream::traits_type::eof() || in.bad()) {
+        if (!data.empty()) {
+            OPENSSL_cleanse(data.data(), data.size());
+        }
         throw std::runtime_error("读取失败或文件大小在读取时发生变化");
     }
     return data;

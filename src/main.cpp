@@ -64,7 +64,12 @@ bool is_terminal() {
 
 struct Password {
     std::string value = std::string(max_password + 2, '\0');
-    ~Password() { OPENSSL_cleanse(value.data(), value.size()); }
+    ~Password() { clear(); }
+
+    void clear() noexcept {
+        OPENSSL_cleanse(value.data(), value.size());
+        value.clear();
+    }
 
     void read(bool from_pipe, bool confirm) {
         std::size_t length = 0;
@@ -104,8 +109,25 @@ struct Password {
             value.find_first_of("\0\r\n", 0, 3) < length) {
             throw std::runtime_error("密码须为 12 到 1023 字节，不能包含 NUL 或换行符");
         }
+        OPENSSL_cleanse(value.data() + length, value.size() - length);
         value.resize(length);
     }
+};
+
+class CleanseOnExit {
+public:
+    explicit CleanseOnExit(cp::Bytes* bytes) noexcept : bytes_(bytes) {}
+    CleanseOnExit(const CleanseOnExit&) = delete;
+    CleanseOnExit& operator=(const CleanseOnExit&) = delete;
+
+    ~CleanseOnExit() {
+        if (bytes_ && !bytes_->empty()) {
+            OPENSSL_cleanse(bytes_->data(), bytes_->size());
+        }
+    }
+
+private:
+    cp::Bytes* bytes_;
 };
 
 int run(std::vector<fs::path> args) {
@@ -125,21 +147,31 @@ int run(std::vector<fs::path> args) {
     if (args.size() == 3 && (args[0] == "encrypt" || args[0] == "decrypt")) {
         const bool encrypting = args[0] == "encrypt";
         const auto limit = cp::max_file_size + (encrypting ? 0 : cp::envelope_size);
-        password.read(from_pipe, encrypting);
-        const auto input = cp::read_file(args[1], limit);
-        const auto result = encrypting ? cp::encrypt(input, password.value)
-                                       : cp::decrypt(input, password.value);
+        cp::Bytes result;
+        {
+            password.read(from_pipe, encrypting);
+            auto input = cp::read_file(args[1], limit);
+            const CleanseOnExit clear_input(encrypting ? &input : nullptr);
+            result = encrypting ? cp::encrypt(input, password.value)
+                                : cp::decrypt(input, password.value);
+            password.clear();
+        }
+        const CleanseOnExit clear_result(encrypting ? nullptr : &result);
         cp::save_file(args[2], result);
         std::cout << (encrypting ? "加密完成，原文件仍保留。\n" : "解密完成，完整性校验通过。\n");
     } else if (args.size() == 3 && args[0] == "keygen") {
         password.read(from_pipe, true);
-        cp::save_keys(args[1], args[2], cp::generate_keys(password.value));
+        const auto keys = cp::generate_keys(password.value);
+        password.clear();
+        cp::save_keys(args[1], args[2], keys);
         std::cout << "已生成 Ed25519 密钥对。请保密保存私钥和密码。\n";
     } else if (args.size() == 4 && args[0] == "sign") {
         const auto key = cp::read_file(args[2], pem_limit);
         password.read(from_pipe, false);
         const auto input = cp::read_file(args[1]);
-        cp::save_file(args[3], cp::sign(input, key, password.value));
+        const auto signature = cp::sign(input, key, password.value);
+        password.clear();
+        cp::save_file(args[3], signature);
         std::cout << "已生成独立签名，原文件未修改。\n";
     } else if (args.size() == 2 && args[0] == "fingerprint" && !from_pipe) {
         std::cout << cp::fingerprint(cp::read_file(args[1], pem_limit)) << '\n';
