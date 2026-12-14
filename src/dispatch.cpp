@@ -1,6 +1,7 @@
 #include "dispatch.hpp"
 
 #include <algorithm>
+#include <numeric>
 #include <stdexcept>
 #include <unordered_set>
 
@@ -60,13 +61,14 @@ std::string Dispatcher::selector() const {
     return layers_.empty() ? state_ : state_ + " - " + offset_;
 }
 
-std::string Dispatcher::route() {
+std::string Dispatcher::route(std::vector<std::size_t>* boundaries) {
     // Each layer consumes a distinct ticket bit. Two tickets first differing
     // at this layer have the same incoming offset and take opposite edges.
     // The two outgoing ports are the next layer's two input labels.
     const auto previous = edits_.name();
     std::string code = "unsigned long " + offset_ + " = " + number(root()) + "; ";
     for (std::size_t i = 0; i < layers_.size(); ++i) {
+        if (boundaries) boundaries->push_back(code.size());
         const auto& layer = layers_[i];
         const auto& next = layers_[(i + 1) % layers_.size()];
         const auto bit = number(layer.bit);
@@ -93,22 +95,59 @@ void Dispatcher::edge(std::size_t from, const std::string& action, const std::st
                      " = " + next + "; " + (run_body ? "break;" : "continue;") + " } ");
 }
 
-std::string Dispatcher::emit(std::size_t entry, const std::string& body) {
+void Dispatcher::terminal(std::size_t from, const std::string& action) {
+    cases_.push_back("case " + number(actions_[from]) + ": { " + action + " } ");
+}
+
+std::string Dispatcher::emit(std::size_t entry, const std::string& body, const Layout* layout) {
     auto init = state_ + " = " + destination(entry);
     std::string walk;
+    std::vector<std::size_t> boundaries;
     if (!layers_.empty()) {
         // An odd stride cycles through all low-bit patterns after 2^depth
         // visits. The counter is local to this evaluation, including recursion.
         const auto stride = number(static_cast<unsigned>(edits_.random() & 0xffffu) | 1u);
         init += ", " + ticket_ + " = " + number(static_cast<unsigned>(edits_.random() & 0xffffffu));
-        walk = route() + ticket_ + " += " + stride + "; ";
+        walk = route(layout ? &boundaries : nullptr) + ticket_ + " += " + stride + "; ";
     }
-    permute(edits_, cases_);
+    std::vector<std::size_t> order(cases_.size());
+    std::iota(order.begin(), order.end(), std::size_t{0});
+    permute(edits_, order);
+    if (layout && order.size() > 1 && order.front() == entry) {
+        std::swap(order.front(), order.back());
+    }
+    if (layout && layout->first_return) {
+        // A recursive call with a deduced result type must be lexically
+        // preceded by the return that establishes the result type.
+        const auto first = std::find(order.begin(), order.end(), *layout->first_return);
+        std::iter_swap(order.begin(), first);
+    }
+    // With no ordinary exit, every terminating path contains a return or
+    // throw. Keep that fact visible to the compiler's return analysis.
+    const auto test = layout && layout->closed ? std::string{} : state_ + " != " + finish();
     auto code = std::string("for (") + (layers_.empty() ? "unsigned " : "unsigned long ") +
-                init + "; " + state_ + " != " + finish() + ";) { " + walk +
-                "switch (" + selector() + ") { ";
-    for (const auto& block : cases_) code += block;
-    return code + "} " + body + " }";
+                init + "; " + test + ";) { ";
+    for (auto& pos : boundaries) pos += code.size();
+    code += walk + "switch (" + selector() + ") { ";
+    for (const auto index : order) {
+        if (layout) boundaries.push_back(code.size());
+        code += cases_[index];
+    }
+    code += "} " + body + " }";
+    if (!layout || !layout->newlines || boundaries.empty()) return code;
+    // Redistribute discarded line breaks only at generated boundaries. Do
+    // not split a token, a raw string, or a user expression.
+    std::string result;
+    std::size_t last = 0, used = 0;
+    for (std::size_t i = 0; i < boundaries.size(); ++i) {
+        result.append(code, last, boundaries[i] - last);
+        last = boundaries[i];
+        const auto target = (i + 1) * layout->newlines / boundaries.size();
+        if (used < target && result.back() == ' ') result.pop_back();
+        for (; used < target; ++used) result += layout->crlf ? "\r\n" : "\n";
+    }
+    result.append(code, last);
+    return result;
 }
 
 std::string Dispatcher::branch(Rewrite& edits, unsigned depth, const std::string& condition,

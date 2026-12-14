@@ -26,13 +26,13 @@ void print_usage(std::ostream& out) {
   codeprotector obfuscate 输入.cpp 输出.cpp [选项]
   codeprotector --version
 
-默认启用五项变换。输出为可直接编译的 C++ 源码，不覆盖已有文件。
-  --passes rename,aliases,cfg,literals,comments
-                                         依次为变量改名、局部类型别名改名、控制流、
-                                         字面量和注释清理。只启用列出的变换
+默认启用六项变换。输出为可直接编译的 C++ 源码，不覆盖已有文件。
+  --passes rename,aliases,structure,cfg,literals,comments
+                                         依次为变量改名、类型别名改名、结构重组、
+                                         局部控制流、字面量和注释清理。只启用列出的变换
   --keep 名称                            保留指定的变量名或类型别名，可重复
   --compact                              额外压缩同行空白，保留换行并核对词法单元
-  --cfg-depth N                          CFG 路由层数 0 到 16，默认 8，0 为原分派方式
+  --cfg-depth N                          路由层数 0 到 16，默认 8，0 为无附加路由层
   --seed N                               固定无符号 64 位种子以复现结果
   --std c++17|c++20|c++23                指定 C++ 标准，默认 c++17
   -I 目录                                添加头文件搜索目录，可重复
@@ -40,18 +40,21 @@ void print_usage(std::ostream& out) {
 
 示例
   codeprotector obfuscate main.cpp main.obf.cpp --seed 42
+  codeprotector obfuscate main.cpp main.flat.cpp --passes structure --cfg-depth 0
   codeprotector obfuscate main.cpp main.obf.cpp --passes rename,cfg --cfg-depth 16
   codeprotector obfuscate branches.cpp demo.cpp --keep label --compact --seed 42
 )";
 }
 
 void select_passes(cp::Options& options, std::string_view list) {
-    options.rename = options.aliases = options.cfg = options.literals = options.comments = false;
+    options.rename = options.aliases = options.structure = false;
+    options.cfg = options.literals = options.comments = false;
     for (;;) {
         const auto comma = list.find(',');
         const auto name = list.substr(0, comma);
         if (name == "rename" && !options.rename) options.rename = true;
         else if (name == "aliases" && !options.aliases) options.aliases = true;
+        else if (name == "structure" && !options.structure) options.structure = true;
         else if (name == "cfg" && !options.cfg) options.cfg = true;
         else if (name == "literals" && !options.literals) options.literals = true;
         else if (name == "comments" && !options.comments) options.comments = true;
@@ -122,8 +125,8 @@ cp::Options parse_options(const std::vector<fs::path>& args) {
             throw std::invalid_argument("选项无效或重复");
         }
     }
-    if (depth_set && !options.cfg) {
-        throw std::invalid_argument("--cfg-depth 需要在 --passes 中启用 cfg");
+    if (depth_set && !options.cfg && !options.structure) {
+        throw std::invalid_argument("--cfg-depth 需要在 --passes 中启用 structure 或 cfg");
     }
     if (!options.keep.empty() && !options.rename && !options.aliases) {
         throw std::invalid_argument("--keep 需要在 --passes 中启用 rename 或 aliases");
@@ -166,6 +169,10 @@ int run(const std::vector<fs::path>& args) {
               << "\n重命名 " << result.symbols << "，CFG 区域 " << result.regions
               << "，字面量 " << result.literals << "，移除注释 " << result.comments << "\n";
     if (result.switches) std::cout << "重排 switch " << result.switches << "\n";
+    if (result.flattened) {
+        std::cout << "结构重组 " << result.flattened << " 个区域，" << result.blocks << " 个基本块\n";
+    }
+    if (result.moved) std::cout << "移动函数定义 " << result.moved << "\n";
     if (result.aliases) std::cout << "类型别名改名 " << result.aliases << "\n";
     if (options.compact) std::cout << "压缩空白 " << result.compacted_bytes << " 字节\n";
     if (result.regions > result.switches && options.cfg_depth) {

@@ -24,6 +24,7 @@ struct Token {
     CXTokenKind kind;
     CXCursor cursor;
     bool frozen = false;
+    bool grouped = false;
 };
 
 struct FlowSite {
@@ -64,6 +65,7 @@ public:
     const std::string& source;
     std::vector<Token> tokens;
     std::vector<FlowSite> statements;
+    std::vector<CXCursor> functions;
     std::unordered_set<unsigned> bindings;
     std::unordered_set<unsigned> external_references;
     std::unordered_set<std::string> macro_names;

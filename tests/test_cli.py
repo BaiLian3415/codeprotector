@@ -67,6 +67,7 @@ class CliTests(unittest.TestCase):
         self.assertIn("obfuscate", help_text)
         self.assertIn("--cfg-depth", help_text)
         self.assertIn("aliases", help_text)
+        self.assertIn("structure", help_text)
         self.assertIn("--keep", help_text)
         self.assertIn("--compact", help_text)
         self.assertEqual(self.invoke("-h"), help_text)
@@ -103,7 +104,8 @@ class CliTests(unittest.TestCase):
                       ("--cfg-depth", "0", "--cfg-depth", "8"),
                       ("--cfg-depth", "8", "--passes", "rename"),
                       ("--passes", "comments", "--cfg-depth", "0"),
-                      ("--passes", "aliases,aliases"), ("--keep",), ("--keep", ""),
+                      ("--passes", "aliases,aliases"), ("--passes", "structure,structure"),
+                      ("--keep",), ("--keep", ""),
                       ("--keep", "2foo"), ("--keep", "a,b"), ("--keep", "x", "--keep", "x"),
                       ("--keep", "value", "--passes", "cfg,literals"),
                       ("--compact", "--compact"), ("--compact", "yes"),
@@ -146,6 +148,21 @@ class CliTests(unittest.TestCase):
         self.assertNotRegex(text, r"\b(Digit|Points|total|number)\b")
         self.assertEqual(text, sample.read_text(encoding="utf-8"))
         self.compare("-O2", expected=b"A=15\nB=26\nC=30\n")
+
+    def test_structure_example(self):
+        self.original.write_bytes((REPO / "examples/structure.cpp").read_bytes())
+        args = ("--passes", "structure", "--cfg-depth", "0", "--seed", "42")
+        stats = self.invoke("obfuscate", self.original, self.output, *args)
+        text = self.output.read_text(encoding="utf-8")
+        self.assertIn("移动函数定义 3", stats)
+        self.assertIn("结构重组 2 个区域，15 个基本块", stats)
+        self.assertEqual(text.count("switch ("), 2)
+        self.assertEqual(text.count("case "), 15)
+        self.assertNotRegex(text, r"\b(if|else|while|break)\b")
+        self.assertIn("int combine(int rounds);", text)
+        self.assertLess(text.index("int main()"), text.index("int points(int rounds) {"))
+        self.assertEqual(text, (REPO / "examples/structure.obf.cpp").read_text(encoding="utf-8"))
+        self.compare("-O2", expected=b"2 2 6 5 0 7 8 2 2 2\n")
 
     def test_seed_and_selected_passes(self):
         original = "int main() { int count = 12; /* note */ count++; --count; return count-12; }\n"
@@ -338,6 +355,279 @@ class CliTests(unittest.TestCase):
         self.assertNotIn("another", text)
         self.assertEqual(fragment.read_bytes(), body)
         self.compare(expected=b"header 3\nmain 3 5\n")
+
+    def test_structure_merges_for_do_and_returns(self):
+        text = self.transform(r'''
+            #include <cstdio>
+            int compute(int n) {
+                int a = 0, i = 0, j = 0;
+                for (i = 0; i < n; ++i) {
+                    if ((n + i) % 3 == 0) continue;
+                    j = 0;
+                    do {
+                        if (++j == 2) continue;
+                        if (j == 5 || j > n) break;
+                        a += j;
+                    } while (j <= i);
+                    if (a > 50) return a + i;
+                }
+                if (a % 3) a += i;
+                else if (a > 10) --a;
+                else a += 2;
+                return a;
+            }
+            int main() {
+                const int values[] = {0, 2, 5, 13, 15, 18, 31};
+                for (int k : values) std::printf("%d ", compute(k));
+            }
+        ''', "--passes", "structure", "--cfg-depth", "0", "--seed", "42")
+        self.assertEqual(text.count("switch ("), 1)
+        self.assertNotRegex(text, r"\b(if|else|while|do|break)\b")
+        self.assertNotIn("for (i =", text)
+        self.assertEqual(text.count("++i"), 1)
+        self.assertEqual(text.count("++j"), 1)
+        self.assertEqual(text.count("a += j;"), 1)
+        self.compare("-O2", "-Werror=return-type", expected=b"2 3 18 70 64 64 70 ")
+
+    def test_structure_boundaries_with_side_effects_and_exceptions(self):
+        text = self.transform(r'''
+            #include <cstdio>
+            int live = 0, made = 0, freed = 0, tests = 0, advanced = 0;
+            struct Guard {
+                int value;
+                explicit Guard(int n) : value(n) { ++made; ++live; }
+                Guard(const Guard&) = delete;
+                ~Guard() { --live; ++freed; }
+                explicit operator bool() & { ++tests; return value < 6; }
+                bool operator!() const = delete;
+            };
+            int run(int stop) {
+                int sum = 0;
+                for (Guard gate{0}; gate; ++gate.value, ++advanced) {
+                    if (gate.value == 1) continue;
+                    if (gate.value == stop) break;
+                    if (gate.value == 4) throw sum;
+                    if (gate.value % 2 == 0) {
+                        Guard local{gate.value};
+                        sum += live;
+                    }
+                }
+                return sum;
+            }
+            int main() {
+                int a = run(3);
+                try { run(6); return 1; }
+                catch (int b) {
+                    std::printf("%d %d %d %d %d %d %d\n", a, b, live, made, freed, tests, advanced);
+                }
+            }
+        ''', "--passes", "structure", "--cfg-depth", "16", "--seed", "1")
+        self.assertNotIn("for (Guard gate", text)
+        self.assertNotIn("if (gate.value", text)
+        self.assertEqual(text.count("Guard local{gate.value}"), 1)
+        self.assertEqual(text.count("throw sum;"), 1)
+        self.compare("-O2", expected=b"4 4 0 6 6 9 7\n")
+
+    def test_structure_nested_for_scopes_and_shadowing(self):
+        text = self.transform(r'''
+            #include <cstdio>
+            int marks = 0, live = 0, total = 0;
+            struct Tick {
+                int j;
+                Tick(int k) : j(k) { ++live; }
+                ~Tick() { ++marks; --live; }
+            };
+            auto eval(int n) {
+                int sum = 0;
+                for (int i = 0; i < n; ++i) {
+                    if (i == 2) continue;
+                    for (Tick i{0}; i.j < 6; ++i.j) {
+                        if (i.j == 1) continue;
+                        if (n == 5 && i.j == 3) return sum + live;
+                        if (i.j == 4) break;
+                        sum += i.j + live;
+                    }
+                    total += live;
+                    if (i > 4) break;
+                    sum += i;
+                }
+                if (n == 6) return eval(5) + sum;
+                return sum;
+            }
+            int main() {
+                int x = eval(6);
+                int y = eval(8);
+                std::printf("%d %d %d %d %d\n", x, y, marks, live, total);
+            }
+        ''', "--passes", "structure", "--cfg-depth", "0", "--seed", "7")
+        self.assertNotRegex(text, r"\b(if|break)\b|for \((int|Tick)\b")
+        self.assertEqual(text.count("Tick i{0};"), 1)
+        self.assertLess(text.index("return sum + live;"), text.index("return eval(5)"))
+        self.assertEqual(text.count("\n"), self.original.read_bytes().count(b"\n"))
+        self.compare("-O2", "-Werror=return-type", expected=b"53 48 11 0 0\n")
+
+    def test_structure_preserves_locals_at_scope_exits(self):
+        text = self.transform(r'''
+            #include <cstdio>
+            int live = 0, destroyed = 0;
+            struct Guard {
+                Guard() { ++live; }
+                ~Guard() { --live; ++destroyed; }
+            };
+            auto calculate(int stop) {
+                int sum = 0;
+                for (int i = 0; i < 5; ++i) {
+                    if (i == 0) { Guard g; sum += live; continue; }
+                    if (stop == 1) { Guard g; int answer = sum + live; return answer; }
+                    if (stop == 2) { Guard g; throw sum + live; }
+                    if (i == 3) { Guard g; sum += live; break; }
+                    sum += i + live;
+                }
+                return sum;
+            }
+            int main() {
+                int a = calculate(0);
+                int b = calculate(1);
+                try { calculate(2); return 1; }
+                catch (int c) { std::printf("%d %d %d %d %d\n", a, b, c, live, destroyed); }
+            }
+        ''', "--passes", "structure", "--cfg-depth", "0", "--seed", "12")
+        self.assertNotRegex(text, r"\b(if|break)\b|for \(int i")
+        self.assertEqual(text.count("Guard g;"), 4)
+        self.assertIn("int answer = sum + live; return answer;", text)
+        self.compare("-O2", "-Werror=return-type", expected=b"5 2 2 0 6\n")
+
+    def test_structure_deduced_recursion_and_dead_tail(self):
+        text = self.transform(r'''
+            #include <cstdio>
+            auto twice(int n) {
+                if (!n) return 1;
+                return 2 * twice(n - 1);
+            }
+            int pick(int n) {
+                if (n > 3) return 4;
+                else return n;
+                ++n;
+            }
+            int main() {
+                auto fib = [](auto& self, int n) {
+                    if (n < 2) return n;
+                    return self(self, n - 1) + self(self, n - 2);
+                };
+                std::printf("%d %d %d\n", twice(5), fib(fib, 7), pick(5));
+            }
+        ''', "--passes", "structure", "--seed", "1", "--cfg-depth", "4")
+        self.assertLess(text.index("return 1;"), text.index("return 2 * twice"))
+        self.assertLess(text.index("return n;", text.index("auto fib")), text.index("return self("))
+        self.assertNotIn("if (!n)", text)
+        self.compare("-O2", "-Werror=return-type", expected=b"32 13 4\n")
+
+    def test_structure_orders_definitions_without_changing_overloads(self):
+        text = self.transform(r'''
+            #include <cstdio>
+            namespace calc {
+                int pick(long value) { return 10 + int(value); }
+                int before() { return pick(2); }
+                int pick(int value) { return 20 + value; }
+                int after() { return pick(2); }
+                [[nodiscard]] int attributed() { return 3; }
+                int optional(int value = 9) { return value; }
+            }
+            static int sum(int a,
+                           int b) noexcept { return a + b; }
+            static int both() { return sum(calc::before(), calc::after()); }
+            int main() {
+                std::printf("%d %d %d %d %d\n", calc::before(), calc::after(),
+                            calc::attributed(), calc::optional(), both());
+            }
+        ''', "--passes", "structure", "--cfg-depth", "0", "--seed", "11")
+        self.assertLess(text.index("int before() {"), text.index("int pick(long value) {"))
+        self.assertLess(text.index("int before() {"), text.index("int pick(int value) {"))
+        self.assertLess(text.index("int after() {"), text.index("int pick(int value) {"))
+        self.assertIn("[[nodiscard]] int attributed() {", text)
+        self.assertEqual(text.count("int value = 9"), 1)
+        self.assertEqual(text.count("\n"), self.original.read_bytes().count(b"\n"))
+        self.compare("-O2", expected=b"12 22 3 9 34\n")
+
+    def test_structure_named_signatures_and_short_functions(self):
+        text = self.transform(r'''
+            #include <string>
+            struct Value { unsigned n; };
+            using Number = unsigned;
+            std::string text(const Value& v) { return std::to_string(v.n); }
+            Value make(Number n) noexcept { unsigned copy = n; return {copy}; }
+            int main() { return text(make(44)) != "44"; }
+        ''', "--passes", "structure", "--cfg-depth", "1", "--seed", "17")
+        self.assertEqual(text.count("return {copy};"), 1)
+        self.assertEqual(text.count("switch ("), 6)
+        self.assertLess(text.index("int main() {"), text.index("std::string text(const Value& v) {"))
+        self.assertIn("std::string text(const Value& v);", text)
+        self.assertIn("Value make(Number n) noexcept {", text)
+        self.compare("-O2", "-Werror=return-type")
+
+    def test_structure_preserves_external_jumps_and_macros(self):
+        text = self.transform(r'''
+            #include <cstdio>
+            #define LABEL(x) #x
+            int main() {
+                int n = 0;
+                goto entry;
+                while (n < 5) {
+                    n += 4;
+                    entry: n += 1;
+                }
+                switch (n) {
+                    case 0: if (false) { case 6: ++n; }
+                    break;
+                    default: return 1;
+                }
+                if (n == 7) n *= 2;
+                else n -= 2;
+                n += 1;
+                std::printf("%s %d %d\n", LABEL(n    +    3), n, __LINE__);
+            }
+        ''', "--passes", "structure", "--compact", "--seed", "95")
+        self.assertIn("goto entry;", text)
+        self.assertIn("while(n<5)", text)
+        self.assertIn("if(false){case 6:", text)
+        self.assertIn("LABEL(n    +    3)", text)
+        self.assertNotIn("if(n==7)", text)
+        self.assertEqual(text.count("\n"), self.original.read_bytes().count(b"\n"))
+        self.compare()
+
+    def test_structure_large_runs_and_seed(self):
+        actions = "".join(f"x = x * 3u + {i}u;\n" for i in range(140))
+        source = '#include <cstdio>' + '\nint main(){ unsigned x=1;\n' + actions
+        source += 'std::printf("%u\\n", x);\n}\n'
+        args = ("--passes", "structure", "--cfg-depth", "0")
+        text = self.transform(source, *args, "--seed", "41")
+        self.assertEqual(text.count("switch ("), 3)
+        self.assertEqual(text.count("case "), 141)
+        self.assertEqual(text.count("x = x * 3u"), 140)
+        self.assertEqual(text.count("\n"), source.count("\n"))
+        order = re.findall(r"x = x \* 3u \+ (\d+)u;", text)
+        self.assertCountEqual(map(int, order), range(140))
+        self.assertNotEqual(order[0], "0")
+        for seed in ("41", "42"):
+            path = self.root / f"again-{seed}.cpp"
+            self.invoke("obfuscate", self.original, path, *args, "--seed", seed)
+            self.assertEqual(text == path.read_text(encoding="utf-8"), seed == "41")
+        self.compare("-O2")
+
+    def test_structure_and_cfg_are_independent(self):
+        source = "int main(){ int n=0; while(n<8){ ++n; if(n==4) break; } return n-4; }\n"
+        text = self.transform(source, "--passes", "structure", "--cfg-depth", "2", "--seed", "51")
+        self.assertEqual(text.count("switch ("), 3)
+        self.assertIn("n-4", text)
+        self.assertNotIn("break; } return", text)
+        self.assertNotIn("if(n==4)", text)
+        self.compare()
+        local = self.root / "local.cpp"
+        stats = self.invoke("obfuscate", self.original, local, "--passes", "cfg",
+                            "--cfg-depth", "2", "--seed", "51")
+        self.assertNotIn("结构重组", stats)
+        self.assertGreater(local.read_text(encoding="utf-8").count("switch ("), 3)
+        self.assertEqual(self.compile_and_run(local), (0, b"", b""))
 
     def test_cfg_depth_seed_and_growth(self):
         code = "int main() { int x = 1; x += 7; x *= 3; return x - 24; }\n"

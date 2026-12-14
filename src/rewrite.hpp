@@ -36,5 +36,7 @@ private:
 };
 
 void transform_flow(Rewrite& edits, unsigned depth);
+void flatten_regions(Rewrite& edits, unsigned depth);
+void reorder_functions(Rewrite& edits);
 
 }  // namespace cp::detail

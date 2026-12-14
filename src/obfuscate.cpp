@@ -309,7 +309,9 @@ Result obfuscate(const std::filesystem::path& input, const std::filesystem::path
         detail::Rewrite edits(syntax, options);
         if (options.rename || options.aliases) detail::rename_locals(edits, options);
         detail::rewrite_tokens(edits, options);
+        if (options.structure) detail::flatten_regions(edits, options.cfg_depth);
         if (options.cfg) detail::transform_flow(edits, options.cfg_depth);
+        if (options.structure) detail::reorder_functions(edits);
         result = std::move(edits.result);
         result.source = edits.render({0, static_cast<unsigned>(source.size())});
     }

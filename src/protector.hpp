@@ -16,6 +16,7 @@ struct Options {
     bool rename = true;
     bool aliases = true;
     bool cfg = true;
+    bool structure = true;
     bool literals = true;
     bool comments = true;
     bool compact = false;
@@ -33,6 +34,9 @@ struct Result {
     unsigned aliases = 0;
     unsigned regions = 0;
     unsigned switches = 0;
+    unsigned flattened = 0;
+    unsigned blocks = 0;
+    unsigned moved = 0;
     unsigned literals = 0;
     unsigned comments = 0;
     std::size_t compacted_bytes = 0;

@@ -195,6 +195,12 @@ void Syntax::freeze(Span span) {
 
 void Syntax::inspect(CXCursor c, CXCursor parent) {
     switch (c.kind) {
+    case CXCursor_FunctionDecl:
+        if ((parent.kind == CXCursor_TranslationUnit || parent.kind == CXCursor_Namespace) &&
+            clang_isCursorDefinition(c) && clang_equalCursors(parent, clang_getCursorSemanticParent(c))) {
+            functions.push_back(c);
+        }
+        break;
     case CXCursor_MacroDefinition:
     case CXCursor_MacroExpansion:
     case CXCursor_InclusionDirective:

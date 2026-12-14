@@ -95,10 +95,20 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $scores = & .\dist\examples\branches.exe
           if ($LASTEXITCODE -ne 0 -or ($scores -join ',') -ne 'A=15,B=26,C=30') { throw 'Incorrect branch output' }
+          & .\dist\codeprotector.exe obfuscate dist/examples/structure.cpp build/structure.cpp --passes structure --cfg-depth 0 --seed 42
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if ((Get-FileHash build/structure.cpp).Hash -ne (Get-FileHash dist/examples/structure.obf.cpp).Hash) {
+            throw 'Installed structure example differs from generated source'
+          }
+          & $env:CP_CLANGXX -std=c++17 -O2 build/structure.cpp -o dist/examples/structure.exe
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $combined = & .\dist\examples\structure.exe
+          if ($LASTEXITCODE -ne 0 -or $combined -ne '2 2 6 5 0 7 8 2 2 2') { throw 'Incorrect structure output' }
           $files = @(
             'codeprotector.exe', 'libclang.dll',
             'examples/fibonacci.exe', 'examples/fibonacci.obf.cpp', 'examples/fibonacci.deep.cpp',
-            'examples/branches.exe', 'examples/branches.obf.cpp'
+            'examples/branches.exe', 'examples/branches.obf.cpp',
+            'examples/structure.exe', 'examples/structure.obf.cpp'
           )
           $checksums = foreach ($name in $files) {
             $hash = (Get-FileHash "dist/$name" -Algorithm SHA256).Hash
@@ -111,4 +121,5 @@ jobs:
         with:
           name: CodeProtector-${{ steps.package.outputs.version }}-windows-x64
           path: dist/
+          compression-level: 9
           if-no-files-found: error
