@@ -29,6 +29,10 @@ bool is_template_parameter(CXCursorKind kind) {
            kind == CXCursor_TemplateTemplateParameter;
 }
 
+bool is_enum_type(CXCursorKind kind) {
+    return kind == CXCursor_EnumDecl;
+}
+
 bool is_function_scope(CXCursor cursor) {
     switch (cursor.kind) {
     case CXCursor_FunctionDecl:
@@ -50,6 +54,8 @@ bool local(CXCursor cursor, const Syntax& tree, const Options& options) {
         if (!options.rename || clang_getCursorSemanticParent(cursor).kind != CXCursor_EnumDecl) {
             return false;
         }
+    } else if (is_enum_type(cursor.kind)) {
+        if (!options.rename) return false;
     } else if (is_template_parameter(cursor.kind)) {
         // Function template parameter names are local to the declaration.
         // Class template parameters remain part of the public type spelling.
@@ -108,7 +114,7 @@ void rename_locals(Rewrite& edits, const Options& options) {
         const auto c = token.cursor;
         const auto ref = clang_getCursorReferenced(c);
         if ((c.kind == CXCursor_TypeRef &&
-             (is_alias(ref.kind) || is_template_parameter(ref.kind))) ||
+             (is_alias(ref.kind) || is_template_parameter(ref.kind) || is_enum_type(ref.kind))) ||
             ((c.kind == CXCursor_DeclRefExpr || c.kind == CXCursor_VariableRef ||
               c.kind == CXCursor_UnexposedExpr || c.kind == CXCursor_TemplateRef) &&
              (ref.kind == CXCursor_ParmDecl || ref.kind == CXCursor_VarDecl ||

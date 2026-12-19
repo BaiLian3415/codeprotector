@@ -271,12 +271,12 @@ class CliTests(unittest.TestCase):
     def test_local_enum_constants_are_renamed(self):
         text = self.transform(r'''
             int main() {
-                enum State { cold = 1, hot = 2 };
-                int value = hot;
-                return value != hot || cold != 1;
+                enum class State { cold = 1, hot = 2 };
+                State value = State::hot;
+                return value != State::hot || static_cast<int>(State::cold) != 1;
             }
         ''', "--passes", "rename", "--seed", "29")
-        self.assertNotRegex(text, r"\b(cold|hot)\b")
+        self.assertNotRegex(text, r"\b(State|cold|hot)\b")
         self.compare()
 
     def test_function_template_parameters_are_renamed(self):
