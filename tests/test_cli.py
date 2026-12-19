@@ -1062,6 +1062,26 @@ class CliTests(unittest.TestCase):
         self.assertIn(" != 0u", text)
         self.compare()
 
+    def test_floating_literals_are_obfuscated(self):
+        text = self.transform(r'''
+            #include <cstdio>
+            #include <type_traits>
+            constexpr float fraction = 0.1f;
+            constexpr double pi = 3.141592653589793;
+            constexpr long double amount = 2.5L;
+            static_assert(std::is_same_v<decltype(fraction), const float>);
+            static_assert(std::is_same_v<decltype(pi), const double>);
+            static_assert(std::is_same_v<decltype(amount), const long double>);
+            int main() {
+                std::printf("%.3f %.15f %.1Lf\n", fraction, pi, amount);
+                return fraction <= 0.0f || pi <= 3.14 || amount != 2.5L;
+            }
+        ''', "--passes", "literals", "--seed", "31")
+        for token in ("0.1f", "3.141592653589793", "2.5L", "3.14", "0.0f"):
+            self.assertNotIn(token, text)
+        self.assertIn("0x", text)
+        self.compare(expected=b"0.100 3.141592653589793 2.5\n")
+
     def test_integer_bases_suffixes_and_overload_resolution(self):
         text = self.transform(r'''
             #include <type_traits>

@@ -1,7 +1,15 @@
 #include "rewrite.hpp"
 
+#include <algorithm>
 #include <charconv>
+#include <cerrno>
+#include <cmath>
+#include <cstdlib>
+#include <iomanip>
 #include <iterator>
+#include <limits>
+#include <locale>
+#include <sstream>
 #include <stdexcept>
 #include <utility>
 
@@ -207,6 +215,46 @@ std::string boolean_literal(Rewrite& edits, std::string_view text) {
     return "((0x" + hex(mask) + "u ^ 0x" + hex(mask ^ value) + "u) != 0u)";
 }
 
+std::string floating_literal(const Token& token) {
+    std::string text(token.text);
+    if (text.empty() || text.find('_') != text.npos) return {};
+    char suffix = 0;
+    if (text.back() == 'f' || text.back() == 'F' || text.back() == 'l' || text.back() == 'L') {
+        suffix = text.back();
+        text.pop_back();
+    }
+    text.erase(std::remove(text.begin(), text.end(), '\''), text.end());
+    if (text.empty()) return {};
+
+    errno = 0;
+    char* end = nullptr;
+    const auto value = std::strtold(text.c_str(), &end);
+    if (end != text.data() + text.size() || errno == ERANGE || !std::isfinite(value)) return {};
+
+    std::ostringstream out;
+    out.imbue(std::locale::classic());
+    out << std::hexfloat;
+    switch (clang_getCanonicalType(clang_getCursorType(token.cursor)).kind) {
+    case CXType_Float:
+        out << std::setprecision(std::numeric_limits<float>::max_digits10)
+            << static_cast<float>(value);
+        break;
+    case CXType_Double:
+        out << std::setprecision(std::numeric_limits<double>::max_digits10)
+            << static_cast<double>(value);
+        break;
+    case CXType_LongDouble:
+        out << std::setprecision(std::numeric_limits<long double>::max_digits10) << value;
+        break;
+    default:
+        return {};
+    }
+    if (!out) return {};
+    auto result = out.str();
+    if (suffix) result += suffix;
+    return result;
+}
+
 bool removable(std::string_view text) {
     return text.find("SPDX-") == text.npos && text.find("Copyright") == text.npos &&
            text.find("copyright") == text.npos && text.find("@license") == text.npos &&
@@ -238,6 +286,8 @@ void rewrite_tokens(Rewrite& edits, const Options& options) {
                 replacement = quoted_literal(token.text, '\'');
             } else if (token.cursor.kind == CXCursor_CXXBoolLiteralExpr) {
                 replacement = boolean_literal(edits, token.text);
+            } else if (token.cursor.kind == CXCursor_FloatingLiteral) {
+                replacement = floating_literal(token);
             }
             if (!replacement.empty() && replacement != token.text) {
                 edits.replace(token.span, std::move(replacement));
