@@ -1,4 +1,4 @@
-# CodeProtector 1.0.1.14 预发布版
+# CodeProtector 1.0.1.15 预发布版
 
 这是 `1.0.1stable` 之前的预发布版本。后续预发布更新只递增第四段版本号。稳定版尚未发布。
 
@@ -14,7 +14,7 @@ CodeProtector 只做 C++ 源码混淆。输入一个 `.cpp` 文件，输出可�
 
 ## 快速开始
 
-在 [GitHub Actions](https://github.com/BaiLian3415/codeprotector/actions/workflows/build.yml) 的成功构建中下载 `CodeProtector-1.0.1.14-windows-x64`，完整解压，保留 `libclang.dll` 和 `clang-resource` 目录。Windows 上处理带有标准库的源码需要安装 Visual Studio 的“使用 C++ 的桌面开发”工作负载和 Windows SDK。建议使用 x64 开发者 PowerShell。
+在 [GitHub Actions](https://github.com/BaiLian3415/codeprotector/actions/workflows/build.yml) 的成功构建中下载 `CodeProtector-1.0.1.15-windows-x64`，完整解压，保留 `libclang.dll` 和 `clang-resource` 目录。Windows 上处理带有标准库的源码需要安装 Visual Studio 的“使用 C++ 的桌面开发”工作负载和 Windows SDK。建议使用 x64 开发者 PowerShell。
 
 包内 `examples` 目录包含三组示例的源码、混淆结果和可执行文件，另附 16 层的 `fibonacci.deep.cpp`。可先运行示例，再用自己的文件生成新源码。
 
@@ -38,6 +38,16 @@ g++ -std=c++17 -O2 examples/demo.cpp -o build/demo
 
 混淆器会解析输入和生成的源码，不会自动执行用户程序。输出路径必须是**尚不存在的新文件**，推荐与输入放在同一目录。再次运行示例时请换一个输出文件名。
 
+## Java 源码保护
+
+Java 使用独立的保守后端处理普通字符串和字符字面量，并清理普通注释。文本块、Javadoc、许可证注释、Unicode 转义和标识符保持不变。
+
+`sh
+python tools/java_protector.py Input.java Output.java
+`
+
+该后端不改写 Java 标识符、注解和控制流。
+
 ## Rust 源码保护
 
 Rust 使用独立的保守后端处理普通字符串、字节字符串、字符字面量和普通注释。原始字符串、生命周期标注、文档注释、许可证注释和标识符保持不变。
@@ -58,7 +68,7 @@ python tools/go_protector.py input.go output.go
 
 该后端不改写 Go 标识符和控制流，适合先降低字面量与注释的可读性。
 
-## 1.0.1.14 的字面量保护
+## 1.0.1.15 的字面量保护
 
 本版默认启用 `structure`。只想查看结构变化时，可以保留原名和常量，关闭附加路由层。
 
