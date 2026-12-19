@@ -1,8 +1,8 @@
-# CodeProtector 1.0.1.15 预发布版
+# CodeProtector 1.0.1stable 稳定版
 
-这是 `1.0.1stable` 之前的预发布版本。后续预发布更新只递增第四段版本号。稳定版尚未发布。
+This is the stable `1.0.1stable` release. Preview updates continue with a fourth numeric component.
 
-CodeProtector 只做 C++ 源码混淆。输入一个 `.cpp` 文件，输出可用原项目工具链编译的 C++ 源码。生成的程序沿用原项目的头文件和库，不需要 CodeProtector、libclang、密码或解密步骤。
+CodeProtector supports conservative C++ protection through libclang and lexical-safe Go, Rust, and Java backends. Generated source remains buildable by the original project toolchain.
 
 默认启用变量改名、局部类型别名改名、结构重组、局部控制流改写、字面量改写和注释清理。需要更紧凑的源码时，额外指定 `--compact`。
 
@@ -14,7 +14,7 @@ CodeProtector 只做 C++ 源码混淆。输入一个 `.cpp` 文件，输出可�
 
 ## 快速开始
 
-在 [GitHub Actions](https://github.com/BaiLian3415/codeprotector/actions/workflows/build.yml) 的成功构建中下载 `CodeProtector-1.0.1.15-windows-x64`，完整解压，保留 `libclang.dll` 和 `clang-resource` 目录。Windows 上处理带有标准库的源码需要安装 Visual Studio 的“使用 C++ 的桌面开发”工作负载和 Windows SDK。建议使用 x64 开发者 PowerShell。
+在 [GitHub Actions](https://github.com/BaiLian3415/codeprotector/actions/workflows/build.yml) 的成功构建中下载 `CodeProtector-1.0.1stable-windows-x64`，完整解压，保留 `libclang.dll` 和 `clang-resource` 目录。Windows 上处理带有标准库的源码需要安装 Visual Studio 的“使用 C++ 的桌面开发”工作负载和 Windows SDK。建议使用 x64 开发者 PowerShell。
 
 包内 `examples` 目录包含三组示例的源码、混淆结果和可执行文件，另附 16 层的 `fibonacci.deep.cpp`。可先运行示例，再用自己的文件生成新源码。
 
@@ -68,7 +68,30 @@ python tools/go_protector.py input.go output.go
 
 该后端不改写 Go 标识符和控制流，适合先降低字面量与注释的可读性。
 
-## 1.0.1.15 的字面量保护
+## Unified file entry
+
+`tools/protect.py` selects a conservative backend by extension and supports C, C++, Go, Rust, and Java. C and C++ require an existing native executable through `--cpp-tool` or `CODEPROTECTOR_CPP`.
+
+```powershell
+python tools/protect.py input.cpp output.cpp --cpp-tool .\codeprotector.exe --seed 42
+python tools/protect.py input.go output.go
+python tools/protect.py input.rs output.rs
+python tools/protect.py Input.java Output.java
+```
+
+The Go, Rust, and Java backends perform lexical-safe rewrites while preserving raw strings, documentation or license comments, and identifiers. Unknown extensions are rejected before any output is written.
+
+## EXE safety inspection
+
+`tools/pe_inspect.py` reads PE32 and PE32+ headers and reports architecture, sections, ASLR, NX, CFG, signing-directory, and debug-directory state.
+
+```powershell
+python tools/pe_inspect.py .\codeprotector.exe
+```
+
+The inspector is read-only. It does not pack, encrypt, or inject a runtime loader, so EXE handling remains auditable for the stable release.
+
+## 1.0.1stable 的字面量保护
 
 本版默认启用 `structure`。只想查看结构变化时，可以保留原名和常量，关闭附加路由层。
 

@@ -71,6 +71,18 @@ jobs:
           $ErrorActionPreference = 'Stop'
           cmake --install build --config Release --prefix dist
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $toolFiles = @(
+            'tools/protect.py', 'tools/pe_inspect.py',
+            'tools/go_protector.py', 'tools/rust_protector.py',
+            'tools/java_protector.py'
+          )
+          foreach ($tool in $toolFiles) {
+            if (!(Test-Path "dist/$tool")) { throw "Missing installed tool: $tool" }
+          }
+          $peReport = python dist/tools/pe_inspect.py dist/codeprotector.exe | ConvertFrom-Json
+          if (!$peReport.architecture -or !$peReport.mitigations.nx_compat) {
+            throw 'PE hardening report is incomplete'
+          }
           $banner = & .\dist\codeprotector.exe --version
           if ($banner -cnotmatch '^CodeProtector ([0-9]+\.[0-9]+\.[0-9]+(?:stable|\.[1-9][0-9]*))$') {
             throw "Invalid version output"

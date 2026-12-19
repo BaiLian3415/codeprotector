@@ -50,6 +50,7 @@ endif()
 
 install(TARGETS codeprotector RUNTIME DESTINATION .)
 install(FILES README.md LICENSE DESTINATION .)
+install(DIRECTORY tools DESTINATION tools FILES_MATCHING PATTERN "*.py")
 install(FILES examples/fibonacci.cpp examples/branches.cpp
               examples/structure.cpp examples/structure.obf.cpp DESTINATION examples)
 if(WIN32)
@@ -79,4 +80,10 @@ if(BUILD_TESTING)
         "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_cli.py" $<TARGET_FILE:codeprotector>
         "${CP_TEST_CXX}" -v)
     set_tests_properties(cli PROPERTIES TIMEOUT 300)
+    foreach(language_test IN ITEMS test_go_protector.py test_rust_protector.py
+                                  test_java_protector.py test_dispatch_and_pe.py)
+        add_test(NAME "${language_test}" COMMAND Python3::Interpreter
+            "${CMAKE_CURRENT_SOURCE_DIR}/tests/${language_test}")
+        set_tests_properties("${language_test}" PROPERTIES TIMEOUT 60)
+    endforeach()
 endif()
