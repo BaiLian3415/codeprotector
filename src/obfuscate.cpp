@@ -229,7 +229,7 @@ std::string integer(Rewrite& edits, const Token& token) {
     return "(" + format(mask) + " ^ " + format(mask ^ value) + ")";
 }
 
-std::string quoted_literal(std::string_view text, char quote) {
+std::string quoted_literal(Rewrite& edits, std::string_view text, char quote) {
     // Keep the encoding prefix and a user-defined suffix. Skip raw strings,
     // multicharacter literals, complex escapes and non-ASCII text.
     const auto first = text.find(quote);
@@ -261,20 +261,34 @@ std::string quoted_literal(std::string_view text, char quote) {
         return {};
     }
     std::string result(text.substr(0, first + 1));
-    const auto octal_escape = [](char c) -> std::string_view {
+    const auto escaped_value = [](char c) -> unsigned {
         switch (c) {
-        case '\'': return "\\047";
-        case '"': return "\\042";
-        case '?': return "\\077";
-        case '\\': return "\\134";
-        case 'a': return "\\007";
-        case 'b': return "\\010";
-        case 'f': return "\\014";
-        case 'n': return "\\012";
-        case 'r': return "\\015";
-        case 't': return "\\011";
-        case 'v': return "\\013";
-        default: return {};
+        case '\'': return 0x27;
+        case '"': return 0x22;
+        case '?': return 0x3f;
+        case '\\': return 0x5c;
+        case 'a': return 0x07;
+        case 'b': return 0x08;
+        case 'f': return 0x0c;
+        case 'n': return 0x0a;
+        case 'r': return 0x0d;
+        case 't': return 0x09;
+        case 'v': return 0x0b;
+        default: return 0x100;
+        }
+    };
+    const bool hexadecimal = (edits.random() & 1u) != 0;
+    const auto append_escape = [&](unsigned value) {
+        if (hexadecimal) {
+            constexpr char digits[] = "0123456789abcdef";
+            result += "\\x";
+            result += digits[value >> 4];
+            result += digits[value & 0xfu];
+        } else {
+            result += '\\';
+            result += static_cast<char>('0' + (value >> 6));
+            result += static_cast<char>('0' + ((value >> 3) & 7));
+            result += static_cast<char>('0' + (value & 7));
         }
     };
     for (auto i = first + 1; i < close; ++i) {
@@ -282,14 +296,10 @@ std::string quoted_literal(std::string_view text, char quote) {
         if (c == '\\') {
             if (i + 1 >= close) return {};
             if (std::string_view("'\"?\\abfnrtv").find(text[i + 1]) == std::string_view::npos) return {};
-            result += octal_escape(text[i + 1]);
+            append_escape(escaped_value(text[i + 1]));
             ++i;
         } else if (c >= 32 && c < 127 && text[i] != quote) {
-            // Three octal digits cannot consume a following digit.
-            result += '\\';
-            result += static_cast<char>('0' + (c >> 6));
-            result += static_cast<char>('0' + ((c >> 3) & 7));
-            result += static_cast<char>('0' + (c & 7));
+            append_escape(c);
         } else {
             return {};
         }
@@ -372,9 +382,9 @@ void rewrite_tokens(Rewrite& edits, const Options& options) {
             if (token.cursor.kind == CXCursor_IntegerLiteral) {
                 replacement = integer(edits, token);
             } else if (token.cursor.kind == CXCursor_StringLiteral) {
-                replacement = quoted_literal(token.text, '"');
+                replacement = quoted_literal(edits, token.text, '"');
             } else if (token.cursor.kind == CXCursor_CharacterLiteral) {
-                replacement = quoted_literal(token.text, '\'');
+                replacement = quoted_literal(edits, token.text, '\'');
             } else if (token.cursor.kind == CXCursor_CXXBoolLiteralExpr) {
                 replacement = boolean_literal(edits, token.text);
             } else if (token.cursor.kind == CXCursor_FloatingLiteral) {
@@ -384,7 +394,7 @@ void rewrite_tokens(Rewrite& edits, const Options& options) {
                 // as a call expression spanning the complete literal and suffix.
                 const auto quote_pos = token.text.find_first_of("\"'");
                 if (quote_pos != token.text.npos) {
-                    replacement = quoted_literal(token.text, token.text[quote_pos]);
+                    replacement = quoted_literal(edits, token.text, token.text[quote_pos]);
                 }
             }
             if (!replacement.empty() && replacement != token.text) {

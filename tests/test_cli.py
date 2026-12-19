@@ -1165,8 +1165,8 @@ class CliTests(unittest.TestCase):
         ''', "--passes", "literals")
         for visible in ("'A'", "L'B'", 'u"AB"', 'U"BC"', 'u8"CD"'):
             self.assertNotIn(visible, text)
-        self.assertIn(r"'\130'_id", text)
-        self.assertIn(r'"\101\102"_size', text)
+        self.assertRegex(text, r"'(?:\\[0-7]{3}|\\x[0-9a-f]{2})'_id")
+        self.assertRegex(text, r'"(?:\\[0-7]{3}|\\x[0-9a-f]{2}){2}"_size')
         self.assertNotIn("'X'_id", text)
         self.assertNotIn('"AB"_size', text)
         self.assertIn(r"'\x42'", text)
@@ -1181,9 +1181,12 @@ class CliTests(unittest.TestCase):
                        text[3] != '"' || tab != '\t';
             }
         ''', "--passes", "literals", "--seed", "1")
-        self.assertIn(r'"\012\011\134\042\077"', text)
-        self.assertIn(r"'\011'", text)
+        self.assertRegex(text, r'"(?:\\[0-7]{3}|\\x[0-9a-f]{2}){5}"')
+        self.assertRegex(text, r"'(?:\\[0-7]{3}|\\x[0-9a-f]{2})'")
         self.assertNotIn(r'"\n\t\\\"?"', text)
+        second = self.root / "second.cpp"
+        self.invoke("obfuscate", self.original, second, "--passes", "literals", "--seed", "2")
+        self.assertNotEqual(text, second.read_text(encoding="utf-8"))
         self.compare()
 
     def test_unevaluated_strings_are_preserved(self):
