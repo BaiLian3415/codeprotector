@@ -12,5 +12,5 @@ int main() {
 case 0x4992b5u: {  v93170a1965d42420 = ( vc08c967f0e5e7b0a < (0x3aae ^ 0x3aa4)) ? 0x14c3c7fu : 0xf295dcu; continue; } case 0x41af83u: { std::cout << vc151df7d6ee5e2d6; v93170a1965d42420 = 0x1255768u; continue; }
 case 0x2303b9u: { std::cout << '\040'; v93170a1965d42420 = 0x134455fu; continue; } case 0x59a6a3u: {  v93170a1965d42420 = (vc08c967f0e5e7b0a > 0x0) ? 0x1159995u : 0x134455fu; continue; }
 case 0x573902u: { ( ++vc08c967f0e5e7b0a); v93170a1965d42420 = 0x13c2891u; continue; } }  } }
-    std::cout << '\n';
+    std::cout << '\012';
 }

@@ -1172,6 +1172,20 @@ class CliTests(unittest.TestCase):
         self.assertIn(r"'\x42'", text)
         self.compare(expected=b"A 66 66 67 CD\n")
 
+    def test_simple_escape_literals_are_obfuscated(self):
+        text = self.transform(r'''
+            int main() {
+                const char* text = "\n\t\\\"?";
+                const char tab = '\t';
+                return text[0] != '\n' || text[1] != '\t' || text[2] != '\\' ||
+                       text[3] != '"' || tab != '\t';
+            }
+        ''', "--passes", "literals", "--seed", "1")
+        self.assertIn(r'"\012\011\134\042\077"', text)
+        self.assertIn(r"'\011'", text)
+        self.assertNotIn(r'"\n\t\\\"?"', text)
+        self.compare()
+
     def test_unevaluated_strings_are_preserved(self):
         text = self.transform(r'''
             extern "C" void api(int);

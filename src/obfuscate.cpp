@@ -231,7 +231,12 @@ std::string quoted_literal(std::string_view text, char quote) {
         if (close + 1 >= text.size()) return {};
         ++close;
     }
-    if (close >= text.size() || (quote == '\'' && close != first + 2)) return {};
+    if (close >= text.size()) return {};
+    if (quote == '\'' && close != first + 2 &&
+        (close != first + 3 || text[first + 1] != '\\' ||
+         std::string_view("'\"?\\abfnrtv").find(text[first + 2]) == std::string_view::npos)) {
+        return {};
+    }
     const auto suffix = text.substr(close + 1);
     if (!suffix.empty() && (suffix.front() != '_' ||
                             suffix.find_first_not_of("_abcdefghijklmnopqrstuvwxyz"
@@ -240,12 +245,28 @@ std::string quoted_literal(std::string_view text, char quote) {
         return {};
     }
     std::string result(text.substr(0, first + 1));
+    const auto octal_escape = [](char c) -> std::string_view {
+        switch (c) {
+        case '\'': return "\\047";
+        case '"': return "\\042";
+        case '?': return "\\077";
+        case '\\': return "\\134";
+        case 'a': return "\\007";
+        case 'b': return "\\010";
+        case 'f': return "\\014";
+        case 'n': return "\\012";
+        case 'r': return "\\015";
+        case 't': return "\\011";
+        case 'v': return "\\013";
+        default: return {};
+        }
+    };
     for (auto i = first + 1; i < close; ++i) {
         const auto c = static_cast<unsigned char>(text[i]);
         if (c == '\\') {
             if (i + 1 >= close) return {};
             if (std::string_view("'\"?\\abfnrtv").find(text[i + 1]) == std::string_view::npos) return {};
-            result.append(text.substr(i, 2));
+            result += octal_escape(text[i + 1]);
             ++i;
         } else if (c >= 32 && c < 127 && text[i] != quote) {
             // Three octal digits cannot consume a following digit.
