@@ -1,4 +1,4 @@
-# CodeProtector 1.0.1.3 预发布版
+# CodeProtector 1.0.1.4 预发布版
 
 这是 `1.0.1stable` 之前的预发布版本。后续预发布更新只递增第四段版本号。稳定版尚未发布。
 
@@ -14,7 +14,7 @@ CodeProtector 只做 C++ 源码混淆。输入一个 `.cpp` 文件，输出可�
 
 ## 快速开始
 
-在 [GitHub Actions](https://github.com/BaiLian3415/codeprotector/actions/workflows/build.yml) 的成功构建中下载 `CodeProtector-1.0.1.3-windows-x64`，完整解压，保留 `libclang.dll` 和 `clang-resource` 目录。Windows 上处理带有标准库的源码需要安装 Visual Studio 的“使用 C++ 的桌面开发”工作负载和 Windows SDK。建议使用 x64 开发者 PowerShell。
+在 [GitHub Actions](https://github.com/BaiLian3415/codeprotector/actions/workflows/build.yml) 的成功构建中下载 `CodeProtector-1.0.1.4-windows-x64`，完整解压，保留 `libclang.dll` 和 `clang-resource` 目录。Windows 上处理带有标准库的源码需要安装 Visual Studio 的“使用 C++ 的桌面开发”工作负载和 Windows SDK。建议使用 x64 开发者 PowerShell。
 
 包内 `examples` 目录包含三组示例的源码、混淆结果和可执行文件，另附 16 层的 `fibonacci.deep.cpp`。可先运行示例，再用自己的文件生成新源码。
 
@@ -38,7 +38,7 @@ g++ -std=c++17 -O2 examples/demo.cpp -o build/demo
 
 混淆器会解析输入和生成的源码，不会自动执行用户程序。输出路径必须是**尚不存在的新文件**，推荐与输入放在同一目录。再次运行示例时请换一个输出文件名。
 
-## 1.0.1.3 的结构重组
+## 1.0.1.4 的结构重组
 
 本版默认启用 `structure`。只想查看结构变化时，可以保留原名和常量，关闭附加路由层。
 
@@ -52,7 +52,7 @@ cl /nologo /std:c++17 /EHsc /utf-8 .\examples\flat.cpp /Fe:flat.exe
 
 - **函数内部**会合并相邻的表达式、条件分支、普通循环、`return` 和 `throw`。每个区域最多 64 个基本块。条件只在需要判断时求值一次，`break` 和 `continue` 连接到各自所属循环的出口和下一轮入口。
 - **局部对象**与依赖它的直线代码保留在同一作用域。内层 `for` 在初始化时声明的变量会在每次进入循环时重新创建，退出内层循环时按原规则销毁。无法把对象的生命周期完整保留在一个块中时，工具只改写其中可以独立处理的部分。
-- **函数之间**按种子重排同一作用域中连续的普通非成员函数定义，每组最多 32 个。保留函数名和调用接口。遇到可能影响重载解析的同名引用、模板、属性、默认参数、推导返回类型或预处理边界时，会缩小或跳过重排范围。
+- **函数之间**按种子重排同一作用域中由纯空白分隔的普通非成员函数定义，每组最多 32 个。保留函数名和调用接口。遇到可能影响重载解析的同名引用、模板、属性、默认参数、推导返回类型或预处理边界时，会缩小或跳过重排范围。
 - **两种控制流选项可以分开使用。** 默认先合并基本块，再由 `cfg` 处理剩余适合局部改写的位置。若要沿用上一版的五项变换，指定 `--passes rename,aliases,cfg,literals,comments`。要保留原控制流和函数顺序，指定 `--passes rename,aliases,literals,comments`。
 
 ## 局部控制流和命名选项
@@ -100,11 +100,11 @@ codeprotector obfuscate 输入.cpp 输出.cpp [--passes rename,aliases,structure
 
 | 变换 | 处理范围 |
 | --- | --- |
-| `rename` | 按 Clang 声明和引用关系改写局部变量、形参和结构化绑定。保留函数名、全局变量、成员及无法可靠绑定的名字。 |
+| `rename` | 按 Clang 声明和引用关系改写局部变量、形参、局部枚举常量和结构化绑定。保留函数名、全局变量、成员及无法可靠绑定的名字。 |
 | `aliases` | 改写函数内的 `using` 和 `typedef` 类型别名及对应的引用。保留类成员别名和为匿名类或枚举命名的声明。 |
 | `structure` | 将可合并的嵌套控制流和相邻语句放入共享分派区域，打乱基本块和符合条件的函数定义顺序。 |
 | `cfg` | 改写适合的连续表达式、短函数、`if/else`、`for`、`while` 和 `do … while`，并重排独立的 `switch` 分支组。 |
-| `literals` | 支持二、八、十、十六进制整数、数字分隔符、常见整数后缀及 C++23 尺寸后缀。保留类型选择规则以及零的空指针常量语义。改写可打印 ASCII 字符及字符串，保留编码前缀。跳过原始字符串、用户定义后缀、复杂转义和 `static_assert` 诊断文字。 |
+| `literals` | 支持布尔值、二、八、十、十六进制整数、数字分隔符、常见整数后缀及 C++23 尺寸后缀。保留类型选择规则以及零的空指针常量语义。改写可打印 ASCII 字符及字符串，保留编码前缀。跳过原始字符串、用户定义后缀、复杂转义和 `static_assert` 诊断文字。 |
 | `comments` | 移除普通注释并保留分隔空白和换行。保留带有 SPDX、Copyright、`@license`、`//!` 或 `/*!` 等标记的注释。 |
 
 省略 `--passes` 时启用表中六项。指定时只执行列出的变换，启用 `structure` 或 `cfg` 即可设置 `--cfg-depth`。`--compact` 默认关闭。工具默认随机选择种子并打印各项改写数量。固定 `--seed` 可以在相同输入、版本、工具链和选项下复现输出，范围为 0 到 18446744073709551615。

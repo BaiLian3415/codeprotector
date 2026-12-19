@@ -268,6 +268,17 @@ class CliTests(unittest.TestCase):
         self.assertNotIn("switch", text)
         self.compare(expected=b"9\n")
 
+    def test_local_enum_constants_are_renamed(self):
+        text = self.transform(r'''
+            int main() {
+                enum State { cold = 1, hot = 2 };
+                int value = hot;
+                return value != hot || cold != 1;
+            }
+        ''', "--passes", "rename", "--seed", "29")
+        self.assertNotRegex(text, r"\b(cold|hot)\b")
+        self.compare()
+
     def test_keep_and_aliases_in_macros_and_headers(self):
         fragment = self.root / "size.inc"
         fragment.write_bytes(b"constexpr int width = sizeof(HeaderType);\n")
@@ -548,6 +559,17 @@ class CliTests(unittest.TestCase):
         self.assertEqual(text.count("int value = 9"), 1)
         self.assertEqual(text.count("\n"), self.original.read_bytes().count(b"\n"))
         self.compare("-O2", expected=b"12 22 3 9 34\n")
+
+    def test_structure_does_not_move_across_global_declarations(self):
+        text = self.transform(r'''
+            int first() { return 1; }
+            int value = 4;
+            int second() { return value; }
+            int main() { return second() - 4; }
+        ''', "--passes", "structure", "--cfg-depth", "0", "--seed", "7")
+        self.assertLess(text.index("int first()"), text.index("int second()"))
+        self.assertLess(text.index("int value = 4;"), text.index("int second()"))
+        self.compare()
 
     def test_structure_named_signatures_and_short_functions(self):
         text = self.transform(r'''
@@ -1024,6 +1046,20 @@ class CliTests(unittest.TestCase):
         self.assertIn("/* literal */ // keep", text)
         self.assertNotIn("quoted", text)
         self.assertIn(" ^ ", text)
+        self.compare()
+
+    def test_boolean_literals_are_obfuscated(self):
+        text = self.transform(r'''
+            #include <type_traits>
+            static_assert(true);
+            static_assert(!false);
+            int main() {
+                bool value = true;
+                return value != true || false;
+            }
+        ''', "--passes", "literals", "--seed", "13")
+        self.assertNotRegex(text, r"\b(true|false)\b")
+        self.assertIn(" != 0u", text)
         self.compare()
 
     def test_integer_bases_suffixes_and_overload_resolution(self):

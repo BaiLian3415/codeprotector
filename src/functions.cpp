@@ -136,7 +136,8 @@ public:
                 const auto end = fn->definition.begin;
                 // A later declaration must not shadow an existing reference
                 // or add a candidate to an earlier overload set.
-                if (start > end || next(start) != syntax_.lower_bound(end) ||
+                if (start > end || !whitespace({start, end}) ||
+                    next(start) != syntax_.lower_bound(end) ||
                     (start < end && !safe({start, end})) || seen_.count(fn->name) ||
                     group_.size() == 32) flush();
             }

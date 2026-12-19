@@ -15,18 +15,8 @@ bool is_alias(CXCursorKind kind) {
     return kind == CXCursor_TypeAliasDecl || kind == CXCursor_TypedefDecl;
 }
 
-bool local(CXCursor cursor, const Syntax& tree, const Options& options) {
-    if (is_alias(cursor.kind)) {
-        if (!options.aliases) return false;
-    } else if (cursor.kind == CXCursor_UnexposedDecl) {
-        if (!options.rename || !tree.bindings.count(tree.location(cursor))) return false;
-    } else {
-        if (!options.rename || (cursor.kind != CXCursor_ParmDecl &&
-                                cursor.kind != CXCursor_VarDecl)) return false;
-        const auto storage = clang_Cursor_getStorageClass(cursor);
-        if (storage == CX_SC_Extern || storage == CX_SC_PrivateExtern) return false;
-    }
-    switch (clang_getCursorSemanticParent(cursor).kind) {
+bool is_function_scope(CXCursor cursor) {
+    switch (cursor.kind) {
     case CXCursor_FunctionDecl:
     case CXCursor_CXXMethod:
     case CXCursor_Constructor:
@@ -37,6 +27,26 @@ bool local(CXCursor cursor, const Syntax& tree, const Options& options) {
     default:
         return false;
     }
+}
+
+bool local(CXCursor cursor, const Syntax& tree, const Options& options) {
+    if (is_alias(cursor.kind)) {
+        if (!options.aliases) return false;
+    } else if (cursor.kind == CXCursor_EnumConstantDecl) {
+        if (!options.rename || clang_getCursorSemanticParent(cursor).kind != CXCursor_EnumDecl) {
+            return false;
+        }
+    } else if (cursor.kind == CXCursor_UnexposedDecl) {
+        if (!options.rename || !tree.bindings.count(tree.location(cursor))) return false;
+    } else {
+        if (!options.rename || (cursor.kind != CXCursor_ParmDecl &&
+                                cursor.kind != CXCursor_VarDecl)) return false;
+        const auto storage = clang_Cursor_getStorageClass(cursor);
+        if (storage == CX_SC_Extern || storage == CX_SC_PrivateExtern) return false;
+    }
+    auto parent = clang_getCursorSemanticParent(cursor);
+    if (cursor.kind == CXCursor_EnumConstantDecl) parent = clang_getCursorSemanticParent(parent);
+    return is_function_scope(parent);
 }
 
 void rename_locals(Rewrite& edits, const Options& options) {
@@ -81,6 +91,7 @@ void rename_locals(Rewrite& edits, const Options& options) {
             ((c.kind == CXCursor_DeclRefExpr || c.kind == CXCursor_VariableRef ||
               c.kind == CXCursor_UnexposedExpr) &&
              (ref.kind == CXCursor_ParmDecl || ref.kind == CXCursor_VarDecl ||
+              ref.kind == CXCursor_EnumConstantDecl ||
               ref.kind == CXCursor_UnexposedDecl))) {
             auto found = symbols.find(tree.location(ref));
             if (found != symbols.end()) {
@@ -189,6 +200,13 @@ std::string quoted_literal(std::string_view text, char quote) {
     return result;
 }
 
+std::string boolean_literal(Rewrite& edits, std::string_view text) {
+    if (text != "true" && text != "false") return {};
+    const auto mask = static_cast<unsigned>(1 + edits.random() % 0x7fffu);
+    const auto value = text == "true" ? 1u : 0u;
+    return "((0x" + hex(mask) + "u ^ 0x" + hex(mask ^ value) + "u) != 0u)";
+}
+
 bool removable(std::string_view text) {
     return text.find("SPDX-") == text.npos && text.find("Copyright") == text.npos &&
            text.find("copyright") == text.npos && text.find("@license") == text.npos &&
@@ -208,7 +226,9 @@ void rewrite_tokens(Rewrite& edits, const Options& options) {
             ++edits.result.comments;
         } else if (token.kind == CXToken_Comment) {
             token.frozen = true;
-        } else if (options.literals && token.kind == CXToken_Literal) {
+        } else if (options.literals &&
+                   (token.kind == CXToken_Literal ||
+                    token.cursor.kind == CXCursor_CXXBoolLiteralExpr)) {
             std::string replacement;
             if (token.cursor.kind == CXCursor_IntegerLiteral) {
                 replacement = integer(edits, token);
@@ -216,6 +236,8 @@ void rewrite_tokens(Rewrite& edits, const Options& options) {
                 replacement = quoted_literal(token.text, '"');
             } else if (token.cursor.kind == CXCursor_CharacterLiteral) {
                 replacement = quoted_literal(token.text, '\'');
+            } else if (token.cursor.kind == CXCursor_CXXBoolLiteralExpr) {
+                replacement = boolean_literal(edits, token.text);
             }
             if (!replacement.empty() && replacement != token.text) {
                 edits.replace(token.span, std::move(replacement));

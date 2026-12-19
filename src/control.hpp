@@ -32,6 +32,20 @@ protected:
         return i < tokens_.size() && tokens_[i].grouped;
     }
 
+    // A function-definition reorder may move a gap before a different
+    // definition. Restrict that operation to physical whitespace so a
+    // declaration, attribute, or other token cannot be moved past a use.
+    bool whitespace(Span range) const {
+        if (!range) return true;
+        for (unsigned i = range.begin; i < range.end; ++i) {
+            const auto c = syntax_.source[i];
+            if (c != ' ' && c != '\t' && c != '\r' && c != '\n' && c != '\f' && c != '\v') {
+                return false;
+            }
+        }
+        return true;
+    }
+
     // Clang usually stops an expression at its last token, excluding the ';'.
     // Find the actual end, including for an unbraced nested statement.
     Span statement(CXCursor c) const {
