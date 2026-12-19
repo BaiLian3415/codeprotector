@@ -279,6 +279,15 @@ class CliTests(unittest.TestCase):
         self.assertNotRegex(text, r"\b(cold|hot)\b")
         self.compare()
 
+    def test_function_template_parameters_are_renamed(self):
+        text = self.transform(r'''
+            template<class Value>
+            Value twice(Value input) { return input + input; }
+            int main() { return twice(3) != 6; }
+        ''', "--passes", "rename", "--seed", "37")
+        self.assertNotRegex(text, r"\b(Value|input)\b")
+        self.compare()
+
     def test_keep_and_aliases_in_macros_and_headers(self):
         fragment = self.root / "size.inc"
         fragment.write_bytes(b"constexpr int width = sizeof(HeaderType);\n")

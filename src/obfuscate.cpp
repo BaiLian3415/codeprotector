@@ -23,6 +23,12 @@ bool is_alias(CXCursorKind kind) {
     return kind == CXCursor_TypeAliasDecl || kind == CXCursor_TypedefDecl;
 }
 
+bool is_template_parameter(CXCursorKind kind) {
+    return kind == CXCursor_TemplateTypeParameter ||
+           kind == CXCursor_NonTypeTemplateParameter ||
+           kind == CXCursor_TemplateTemplateParameter;
+}
+
 bool is_function_scope(CXCursor cursor) {
     switch (cursor.kind) {
     case CXCursor_FunctionDecl:
@@ -42,6 +48,12 @@ bool local(CXCursor cursor, const Syntax& tree, const Options& options) {
         if (!options.aliases) return false;
     } else if (cursor.kind == CXCursor_EnumConstantDecl) {
         if (!options.rename || clang_getCursorSemanticParent(cursor).kind != CXCursor_EnumDecl) {
+            return false;
+        }
+    } else if (is_template_parameter(cursor.kind)) {
+        // Function template parameter names are local to the declaration.
+        // Class template parameters remain part of the public type spelling.
+        if (!options.rename || clang_getCursorSemanticParent(cursor).kind != CXCursor_FunctionTemplate) {
             return false;
         }
     } else if (cursor.kind == CXCursor_UnexposedDecl) {
@@ -95,11 +107,13 @@ void rename_locals(Rewrite& edits, const Options& options) {
         if (token.kind != CXToken_Identifier || token.frozen) continue;
         const auto c = token.cursor;
         const auto ref = clang_getCursorReferenced(c);
-        if ((c.kind == CXCursor_TypeRef && is_alias(ref.kind)) ||
+        if ((c.kind == CXCursor_TypeRef &&
+             (is_alias(ref.kind) || is_template_parameter(ref.kind))) ||
             ((c.kind == CXCursor_DeclRefExpr || c.kind == CXCursor_VariableRef ||
-              c.kind == CXCursor_UnexposedExpr) &&
+              c.kind == CXCursor_UnexposedExpr || c.kind == CXCursor_TemplateRef) &&
              (ref.kind == CXCursor_ParmDecl || ref.kind == CXCursor_VarDecl ||
               ref.kind == CXCursor_EnumConstantDecl ||
+              is_template_parameter(ref.kind) ||
               ref.kind == CXCursor_UnexposedDecl))) {
             auto found = symbols.find(tree.location(ref));
             if (found != symbols.end()) {
