@@ -199,7 +199,7 @@ class CliTests(unittest.TestCase):
                 std::printf("%d %d %d %d %d\n", score, saved, shared, ::shared, item.value(3));
             }
         ''', "--passes", "rename")
-        self.assertNotRegex(text, r"\b(score|delta|arg|increment)\b")
+        self.assertNotRegex(text, r"\b(score|delta|arg|increment|alias)\b")
         self.assertIn("int total;", text)
         self.assertIn("this->total", text)
         self.assertIn("int shared = 19;", text)

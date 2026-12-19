@@ -59,6 +59,13 @@ bool within_function(CXCursor cursor) {
     return false;
 }
 
+bool is_init_capture(CXCursor cursor, const Syntax& tree) {
+    if (cursor.kind != CXCursor_VariableRef) return false;
+    const auto declaration = clang_getCursorReferenced(cursor);
+    return declaration.kind == CXCursor_VarDecl &&
+           tree.location(declaration) == tree.location(cursor);
+}
+
 bool local(CXCursor cursor, const Syntax& tree, const Options& options) {
     if (is_alias(cursor.kind)) {
         if (!options.aliases) return false;
@@ -76,6 +83,8 @@ bool local(CXCursor cursor, const Syntax& tree, const Options& options) {
         }
     } else if (is_label(cursor.kind)) {
         if (!options.rename) return false;
+    } else if (is_init_capture(cursor, tree)) {
+        if (!options.rename) return false;
     } else if (cursor.kind == CXCursor_UnexposedDecl) {
         if (!options.rename || !tree.bindings.count(tree.location(cursor))) return false;
     } else {
@@ -86,7 +95,12 @@ bool local(CXCursor cursor, const Syntax& tree, const Options& options) {
     }
     auto parent = clang_getCursorSemanticParent(cursor);
     if (cursor.kind == CXCursor_EnumConstantDecl) parent = clang_getCursorSemanticParent(parent);
-    return is_label(cursor.kind) ? within_function(parent) : is_function_scope(parent);
+    if (is_label(cursor.kind)) return within_function(parent);
+    // An init-capture can only appear in a block-scope lambda, so its
+    // declaration is necessarily local to a function even when libclang leaves
+    // the LambdaExpr without a semantic parent.
+    if (is_init_capture(cursor, tree)) return true;
+    return is_function_scope(parent);
 }
 
 void rename_locals(Rewrite& edits, const Options& options) {
@@ -108,7 +122,7 @@ void rename_locals(Rewrite& edits, const Options& options) {
             keep.emplace(token.text);
         } else if (local(c, tree, options) && tree.location(c) == token.span.begin &&
                    spelling(c) == token.text && !tree.external_references.count(token.span.begin) &&
-                   tree.extent(clang_getCursorSemanticParent(c))) {
+                   (is_init_capture(c, tree) || tree.extent(clang_getCursorSemanticParent(c)))) {
             if (is_alias(c.kind)) {
                 // A typedef can also supply the name of an unnamed class or enum.
                 for (const auto child : children(c)) {
@@ -138,7 +152,9 @@ void rename_locals(Rewrite& edits, const Options& options) {
             auto found = symbols.find(tree.location(ref));
             if (found != symbols.end()) {
                 if (token.text != found->second.name) keep.insert(found->second.name);
-                else found->second.occurrences.push_back(token.span);
+                else if (tree.location(ref) != token.span.begin) {
+                    found->second.occurrences.push_back(token.span);
+                }
             }
             continue;
         }
