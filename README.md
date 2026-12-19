@@ -1,4 +1,4 @@
-# CodeProtector 1.0.1.7 预发布版
+# CodeProtector 1.0.1.8 预发布版
 
 这是 `1.0.1stable` 之前的预发布版本。后续预发布更新只递增第四段版本号。稳定版尚未发布。
 
@@ -14,7 +14,7 @@ CodeProtector 只做 C++ 源码混淆。输入一个 `.cpp` 文件，输出可�
 
 ## 快速开始
 
-在 [GitHub Actions](https://github.com/BaiLian3415/codeprotector/actions/workflows/build.yml) 的成功构建中下载 `CodeProtector-1.0.1.7-windows-x64`，完整解压，保留 `libclang.dll` 和 `clang-resource` 目录。Windows 上处理带有标准库的源码需要安装 Visual Studio 的“使用 C++ 的桌面开发”工作负载和 Windows SDK。建议使用 x64 开发者 PowerShell。
+在 [GitHub Actions](https://github.com/BaiLian3415/codeprotector/actions/workflows/build.yml) 的成功构建中下载 `CodeProtector-1.0.1.8-windows-x64`，完整解压，保留 `libclang.dll` 和 `clang-resource` 目录。Windows 上处理带有标准库的源码需要安装 Visual Studio 的“使用 C++ 的桌面开发”工作负载和 Windows SDK。建议使用 x64 开发者 PowerShell。
 
 包内 `examples` 目录包含三组示例的源码、混淆结果和可执行文件，另附 16 层的 `fibonacci.deep.cpp`。可先运行示例，再用自己的文件生成新源码。
 
@@ -38,7 +38,7 @@ g++ -std=c++17 -O2 examples/demo.cpp -o build/demo
 
 混淆器会解析输入和生成的源码，不会自动执行用户程序。输出路径必须是**尚不存在的新文件**，推荐与输入放在同一目录。再次运行示例时请换一个输出文件名。
 
-## 1.0.1.7 的结构重组
+## 1.0.1.8 的字面量保护
 
 本版默认启用 `structure`。只想查看结构变化时，可以保留原名和常量，关闭附加路由层。
 
@@ -104,7 +104,7 @@ codeprotector obfuscate 输入.cpp 输出.cpp [--passes rename,aliases,structure
 | `aliases` | 改写函数内的 `using` 和 `typedef` 类型别名及对应的引用。保留类成员别名和为匿名类或枚举命名的声明。 |
 | `structure` | 将可合并的嵌套控制流和相邻语句放入共享分派区域，打乱基本块和符合条件的函数定义顺序。 |
 | `cfg` | 改写适合的连续表达式、短函数、`if/else`、`for`、`while` 和 `do … while`，并重排独立的 `switch` 分支组。 |
-| `literals` | 支持布尔值、浮点数、二、八、十、十六进制整数、数字分隔符、常见整数后缀及 C++23 尺寸后缀。浮点数会转换为等值的十六进制表示，并保留 `float`、`double` 和 `long double` 类型。保留整数类型选择规则以及零的空指针常量语义。改写可打印 ASCII 字符及字符串，保留编码前缀。跳过原始字符串、用户定义后缀、复杂转义和 `static_assert` 诊断文字。 |
+| `literals` | 支持布尔值、浮点数、二、八、十、十六进制整数、数字分隔符、常见整数后缀及 C++23 尺寸后缀。浮点数会转换为等值的十六进制表示，并保留 `float`、`double` 和 `long double` 类型。保留整数类型选择规则以及零的空指针常量语义。改写可打印 ASCII 字符及字符串，保留编码前缀。保留原始字符串和复杂转义，以及 `static_assert` 诊断文字。字符和字符串用户定义字面量会改写引号内的内容并保留后缀。 |
 | `comments` | 移除普通注释并保留分隔空白和换行。保留带有 SPDX、Copyright、`@license`、`//!` 或 `/*!` 等标记的注释。 |
 
 省略 `--passes` 时启用表中六项。指定时只执行列出的变换，启用 `structure` 或 `cfg` 即可设置 `--cfg-depth`。`--compact` 默认关闭。工具默认随机选择种子并打印各项改写数量。固定 `--seed` 可以在相同输入、版本、工具链和选项下复现输出，范围为 0 到 18446744073709551615。

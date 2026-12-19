@@ -1129,21 +1129,28 @@ class CliTests(unittest.TestCase):
             #include <cstdio>
             #include <type_traits>
             constexpr char operator""_id(char c) { return c; }
+            constexpr int operator""_size(const char*, unsigned long long n) {
+                return static_cast<int>(n);
+            }
             constexpr auto narrow = 'A';
             constexpr auto wide = L'B';
             constexpr auto alpha = u"AB";
             constexpr auto beta = U"BC";
             constexpr auto gamma = u8"CD";
+            constexpr auto tagged = "AB"_size;
             static_assert(std::is_same_v<decltype(u'X'), char16_t>);
             static_assert(std::is_same_v<decltype(U'Q'), char32_t>);
-            static_assert('X'_id == 88 && '\x42' == 66);
+            static_assert('X'_id == 88 && tagged == 2 && '\x42' == 66);
             int main() {
                 std::printf("%c %d %d %d %s\n", narrow, int(wide), int(alpha[1]), int(beta[1]), gamma);
             }
         ''', "--passes", "literals")
         for visible in ("'A'", "L'B'", 'u"AB"', 'U"BC"', 'u8"CD"'):
             self.assertNotIn(visible, text)
-        self.assertIn("'X'_id", text)
+        self.assertIn(r"'\130'_id", text)
+        self.assertIn(r'"\101\102"_size', text)
+        self.assertNotIn("'X'_id", text)
+        self.assertNotIn('"AB"_size', text)
         self.assertIn(r"'\x42'", text)
         self.compare(expected=b"A 66 66 67 CD\n")
 

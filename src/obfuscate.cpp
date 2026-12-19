@@ -199,18 +199,36 @@ std::string integer(Rewrite& edits, const Token& token) {
 }
 
 std::string quoted_literal(std::string_view text, char quote) {
-    // Keep the encoding prefix. Skip raw strings, user-defined suffixes,
+    // Keep the encoding prefix and a user-defined suffix. Skip raw strings,
     // multicharacter literals, complex escapes and non-ASCII text.
     const auto first = text.find(quote);
-    if (first == text.npos || text.size() <= first + 2 || text.back() != quote) return {};
+    if (first == text.npos || text.size() <= first + 2) return {};
     const auto prefix = text.substr(0, first);
     if (!prefix.empty() && prefix != "L" && prefix != "u" &&
         prefix != "U" && prefix != "u8") return {};
-    if (quote == '\'' && text.size() != first + 3) return {};
+
+    std::size_t close = first + 1;
+    for (; close < text.size(); ++close) {
+        if (text[close] != '\\') {
+            if (text[close] == quote) break;
+            continue;
+        }
+        if (close + 1 >= text.size()) return {};
+        ++close;
+    }
+    if (close >= text.size() || (quote == '\'' && close != first + 2)) return {};
+    const auto suffix = text.substr(close + 1);
+    if (!suffix.empty() && (suffix.front() != '_' ||
+                            suffix.find_first_not_of("_abcdefghijklmnopqrstuvwxyz"
+                                                     "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789") !=
+                                suffix.npos)) {
+        return {};
+    }
     std::string result(text.substr(0, first + 1));
-    for (auto i = first + 1; i + 1 < text.size(); ++i) {
+    for (auto i = first + 1; i < close; ++i) {
         const auto c = static_cast<unsigned char>(text[i]);
         if (c == '\\') {
+            if (i + 1 >= close) return {};
             if (std::string_view("'\"?\\abfnrtv").find(text[i + 1]) == std::string_view::npos) return {};
             result.append(text.substr(i, 2));
             ++i;
@@ -224,7 +242,8 @@ std::string quoted_literal(std::string_view text, char quote) {
             return {};
         }
     }
-    result += quote;
+    result += text[close];
+    result += suffix;
     return result;
 }
 
@@ -308,6 +327,13 @@ void rewrite_tokens(Rewrite& edits, const Options& options) {
                 replacement = boolean_literal(edits, token.text);
             } else if (token.cursor.kind == CXCursor_FloatingLiteral) {
                 replacement = floating_literal(token);
+            } else if (token.cursor.kind == CXCursor_CallExpr) {
+                // libclang annotates character and string user-defined literals
+                // as a call expression spanning the complete literal and suffix.
+                const auto quote_pos = token.text.find_first_of("\"'");
+                if (quote_pos != token.text.npos) {
+                    replacement = quoted_literal(token.text, token.text[quote_pos]);
+                }
             }
             if (!replacement.empty() && replacement != token.text) {
                 edits.replace(token.span, std::move(replacement));
