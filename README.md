@@ -1,4 +1,4 @@
-# CodeProtector 1.0.1.8 预发布版
+# CodeProtector 1.0.1.9 预发布版
 
 这是 `1.0.1stable` 之前的预发布版本。后续预发布更新只递增第四段版本号。稳定版尚未发布。
 
@@ -14,7 +14,7 @@ CodeProtector 只做 C++ 源码混淆。输入一个 `.cpp` 文件，输出可�
 
 ## 快速开始
 
-在 [GitHub Actions](https://github.com/BaiLian3415/codeprotector/actions/workflows/build.yml) 的成功构建中下载 `CodeProtector-1.0.1.8-windows-x64`，完整解压，保留 `libclang.dll` 和 `clang-resource` 目录。Windows 上处理带有标准库的源码需要安装 Visual Studio 的“使用 C++ 的桌面开发”工作负载和 Windows SDK。建议使用 x64 开发者 PowerShell。
+在 [GitHub Actions](https://github.com/BaiLian3415/codeprotector/actions/workflows/build.yml) 的成功构建中下载 `CodeProtector-1.0.1.9-windows-x64`，完整解压，保留 `libclang.dll` 和 `clang-resource` 目录。Windows 上处理带有标准库的源码需要安装 Visual Studio 的“使用 C++ 的桌面开发”工作负载和 Windows SDK。建议使用 x64 开发者 PowerShell。
 
 包内 `examples` 目录包含三组示例的源码、混淆结果和可执行文件，另附 16 层的 `fibonacci.deep.cpp`。可先运行示例，再用自己的文件生成新源码。
 
@@ -38,7 +38,7 @@ g++ -std=c++17 -O2 examples/demo.cpp -o build/demo
 
 混淆器会解析输入和生成的源码，不会自动执行用户程序。输出路径必须是**尚不存在的新文件**，推荐与输入放在同一目录。再次运行示例时请换一个输出文件名。
 
-## 1.0.1.8 的字面量保护
+## 1.0.1.9 的字面量保护
 
 本版默认启用 `structure`。只想查看结构变化时，可以保留原名和常量，关闭附加路由层。
 
@@ -100,7 +100,7 @@ codeprotector obfuscate 输入.cpp 输出.cpp [--passes rename,aliases,structure
 
 | 变换 | 处理范围 |
 | --- | --- |
-| `rename` | 按 Clang 声明和引用关系改写局部变量、形参、函数模板参数、局部枚举类型及常量和结构化绑定。保留函数名、全局变量、成员及无法可靠绑定的名字。 |
+| `rename` | 按 Clang 声明和引用关系改写局部变量、形参、函数模板参数、函数内标签及其 goto 引用、局部枚举类型及常量和结构化绑定。保留函数名、全局变量、成员及无法可靠绑定的名字。 |
 | `aliases` | 改写函数内的 `using` 和 `typedef` 类型别名及对应的引用。保留类成员别名和为匿名类或枚举命名的声明。 |
 | `structure` | 将可合并的嵌套控制流和相邻语句放入共享分派区域，打乱基本块和符合条件的函数定义顺序。 |
 | `cfg` | 改写适合的连续表达式、短函数、`if/else`、`for`、`while` 和 `do … while`，并重排独立的 `switch` 分支组。 |

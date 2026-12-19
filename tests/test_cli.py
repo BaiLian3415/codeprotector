@@ -288,6 +288,22 @@ class CliTests(unittest.TestCase):
         self.assertNotRegex(text, r"\b(Value|input)\b")
         self.compare()
 
+    def test_function_labels_and_gotos_are_renamed(self):
+        text = self.transform(r'''
+            int main() {
+                int value = 0;
+                goto start;
+            exit_point:
+                return value != 3;
+            start:
+                ++value;
+                if (value < 3) goto start;
+                goto exit_point;
+            }
+        ''', "--passes", "rename", "--seed", "17")
+        self.assertNotRegex(text, r"\b(start|exit_point)\b")
+        self.compare()
+
     def test_keep_and_aliases_in_macros_and_headers(self):
         fragment = self.root / "size.inc"
         fragment.write_bytes(b"constexpr int width = sizeof(HeaderType);\n")
@@ -1026,8 +1042,10 @@ class CliTests(unittest.TestCase):
                 if (total > 0) std::printf("%d\n", total);
             }
         ''')
-        self.assertIn("goto first;", text)
-        self.assertIn("first:", text)
+        target = re.search(r"goto (v[0-9a-f]+);", text)
+        self.assertIsNotNone(target)
+        self.assertIn(target.group(1) + ":", text)
+        self.assertNotIn("goto first;", text)
         self.assertIn("while", text)
         self.assertIn("switch", text)
         self.compare(expected=b"45\n")

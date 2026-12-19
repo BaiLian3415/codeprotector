@@ -33,6 +33,10 @@ bool is_enum_type(CXCursorKind kind) {
     return kind == CXCursor_EnumDecl;
 }
 
+bool is_label(CXCursorKind kind) {
+    return kind == CXCursor_LabelStmt;
+}
+
 bool is_function_scope(CXCursor cursor) {
     switch (cursor.kind) {
     case CXCursor_FunctionDecl:
@@ -45,6 +49,14 @@ bool is_function_scope(CXCursor cursor) {
     default:
         return false;
     }
+}
+
+bool within_function(CXCursor cursor) {
+    for (auto current = cursor; !clang_Cursor_isNull(current);
+         current = clang_getCursorSemanticParent(current)) {
+        if (is_function_scope(current)) return true;
+    }
+    return false;
 }
 
 bool local(CXCursor cursor, const Syntax& tree, const Options& options) {
@@ -62,6 +74,8 @@ bool local(CXCursor cursor, const Syntax& tree, const Options& options) {
         if (!options.rename || clang_getCursorSemanticParent(cursor).kind != CXCursor_FunctionTemplate) {
             return false;
         }
+    } else if (is_label(cursor.kind)) {
+        if (!options.rename) return false;
     } else if (cursor.kind == CXCursor_UnexposedDecl) {
         if (!options.rename || !tree.bindings.count(tree.location(cursor))) return false;
     } else {
@@ -72,7 +86,7 @@ bool local(CXCursor cursor, const Syntax& tree, const Options& options) {
     }
     auto parent = clang_getCursorSemanticParent(cursor);
     if (cursor.kind == CXCursor_EnumConstantDecl) parent = clang_getCursorSemanticParent(parent);
-    return is_function_scope(parent);
+    return is_label(cursor.kind) ? within_function(parent) : is_function_scope(parent);
 }
 
 void rename_locals(Rewrite& edits, const Options& options) {
@@ -115,12 +129,12 @@ void rename_locals(Rewrite& edits, const Options& options) {
         const auto ref = clang_getCursorReferenced(c);
         if ((c.kind == CXCursor_TypeRef &&
              (is_alias(ref.kind) || is_template_parameter(ref.kind) || is_enum_type(ref.kind))) ||
-            ((c.kind == CXCursor_DeclRefExpr || c.kind == CXCursor_VariableRef ||
-              c.kind == CXCursor_UnexposedExpr || c.kind == CXCursor_TemplateRef) &&
-             (ref.kind == CXCursor_ParmDecl || ref.kind == CXCursor_VarDecl ||
-              ref.kind == CXCursor_EnumConstantDecl ||
-              is_template_parameter(ref.kind) ||
-              ref.kind == CXCursor_UnexposedDecl))) {
+            (((c.kind == CXCursor_DeclRefExpr || c.kind == CXCursor_VariableRef ||
+               c.kind == CXCursor_UnexposedExpr || c.kind == CXCursor_TemplateRef) &&
+              (ref.kind == CXCursor_ParmDecl || ref.kind == CXCursor_VarDecl ||
+               ref.kind == CXCursor_EnumConstantDecl || is_template_parameter(ref.kind) ||
+               ref.kind == CXCursor_UnexposedDecl)) ||
+             (c.kind == CXCursor_LabelRef && is_label(ref.kind)))) {
             auto found = symbols.find(tree.location(ref));
             if (found != symbols.end()) {
                 if (token.text != found->second.name) keep.insert(found->second.name);
@@ -134,7 +148,8 @@ void rename_locals(Rewrite& edits, const Options& options) {
         const std::string name(token.text);
         if (candidates.count(name) &&
             (tree.location(c) != token.span.begin ||
-             (!clang_isDeclaration(c.kind) && !clang_isDeclaration(ref.kind)))) {
+             (c.kind != CXCursor_LabelStmt && !clang_isDeclaration(c.kind) &&
+              !clang_isDeclaration(ref.kind)))) {
             keep.insert(name);
         }
     }
